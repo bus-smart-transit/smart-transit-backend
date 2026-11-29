@@ -17,7 +17,8 @@ use RuntimeException;
  * 2026-11-29 (user): two more bus companies, Bachelor and Mindanao Star, on the same roads as the source company
  * (Davao Metro Shuttle by default). Each company gets:
  *  - an Operator (company admin), 2 Drivers and 2 Chauffeurs (made-up names, text messages off);
- *  - its own copy of every route of the source company, with its own stops at the same places (the passenger sees one
+ *  - its own copy of the source company's routes it serves (`routes`: words of the route name; 2026-11-29, user:
+ *    Bachelor runs north and east, Mindanao Star south), with its own stops at the same places (the passenger sees one
  *    place per stop: PlaceGroups), the road line copied (no routing-engine call), and the source company's general fares
  *    and baggage prices;
  *  - 3 buses on all those routes, with automatic body numbers (B-0001, MS-0001).
@@ -35,6 +36,7 @@ class CompanyExpansionSeeder extends Seeder
     public const COMPANIES = [
         'Bachelor' => [
             'slug' => 'bachelor',
+            'routes' => ['Mati', 'Nabunturan', 'Tagum', 'Cateel'],
             'operator' => 'Gerardo Lumapas',
             'drivers' => ['Ramil Sarmiento', 'Jerome Abellana'],
             'chauffeurs' => ['Arnel Cabahug', 'Kristine Joy Lagura'],
@@ -43,6 +45,7 @@ class CompanyExpansionSeeder extends Seeder
         ],
         'Mindanao Star' => [
             'slug' => 'mindanaostar',
+            'routes' => ['Digos'],
             'operator' => 'Maricel Tumulak',
             'drivers' => ['Dennis Villaflores', 'Joel Pacana'],
             'chauffeurs' => ['Rhea Mae Ampong', 'Ronnie Bacalso'],
@@ -98,7 +101,7 @@ class CompanyExpansionSeeder extends Seeder
             $account('conductor', $person, 'chauffeur'.($i + 1), 4 + $i);
         }
 
-        $routeIds = $this->copyRoutes($source, $company);
+        $routeIds = $this->copyRoutes($source, $company, $plan['routes']);
         $this->copyFares($source, $company, $routeIds);
 
         $fleets = app(FleetService::class);
@@ -117,11 +120,15 @@ class CompanyExpansionSeeder extends Seeder
      *
      * @return array<int, int> source route id => new route id
      */
-    private function copyRoutes(Company $source, Company $company): array
+    private function copyRoutes(Company $source, Company $company, array $serves): array
     {
         $stopMap = [];
         $routeMap = [];
+        $pattern = '/\b('.implode('|', array_map(fn (string $word) => preg_quote($word, '/'), $serves)).')\b/i';
         foreach (Route::where('company_id', $source->company_id)->orderBy('route_id')->get() as $route) {
+            if (! preg_match($pattern, (string) $route->route_name)) {
+                continue; // a route this company does not run
+            }
             $copy = $route->replicate(['route_geometry']);
             $copy->company_id = $company->company_id;
             $copy->save();
