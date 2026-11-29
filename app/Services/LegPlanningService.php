@@ -48,7 +48,7 @@ class LegPlanningService
      *
      * @return array<string, mixed>
      */
-    public function plan(int $routeId, ?string $service, string $date, string $firstTime, ?int $legCount = null): array
+    public function plan(int $routeId, ?string $service, string $date, string $firstTime, ?int $legCount = null, int $startIndex = 0): array
     {
         $timezone = config('app.timezone', 'Asia/Manila');
         $buffer = self::bufferMinutes();
@@ -56,15 +56,17 @@ class LegPlanningService
         $dayStart = Carbon::parse($date.' '.$firstTime, $timezone);
         $workLimit = $dayStart->copy()->addMinutes((int) round(config('duty_rules.normal_work_hours') * 60));
 
+        // 2026-11-29 (user): planning may start at any leg (the Schedule form refills the legs after the one the
+        // Operator changed), so leg numbers and directions continue from $startIndex.
         $legs = [];
         $start = $dayStart->copy();
-        while (count($legs) < ($legCount ?? $maxLegs)) {
-            $index = count($legs);
+        while (count($legs) < ($legCount ?? max(1, $maxLegs - $startIndex))) {
+            $index = $startIndex + count($legs);
             $leg = $this->leg($routeId, $service, $index, $start, $date);
 
             // Planner decides: a new round trip starts only if both its legs still end inside the normal work day.
             if ($legCount === null && $index > 0 && $index % 2 === 0) {
-                $returnLeg = $leg['expected_end_at'] ? $this->leg($routeId, $service, $index + 1, $leg['expected_end_at']->copy()->addMinutes($buffer), $date) : null;
+                $returnLeg = $leg['expected_end_at'] ? $this->leg($routeId, $service, $index + 1, self::roundUp($leg['expected_end_at']->copy()->addMinutes($buffer)), $date) : null;
                 if (! $returnLeg || ! $returnLeg['expected_end_at'] || $returnLeg['expected_end_at']->gt($workLimit)) {
                     break;
                 }
@@ -74,7 +76,7 @@ class LegPlanningService
             if (! $leg['expected_end_at']) {
                 break; // the travel time is unknown: nothing more can be suggested
             }
-            $start = $leg['expected_end_at']->copy()->addMinutes($buffer);
+            $start = self::roundUp($leg['expected_end_at']->copy()->addMinutes($buffer));
         }
 
         return [
@@ -135,6 +137,19 @@ class LegPlanningService
     public static function maxLegs(): int
     {
         return max(1, (int) config('shift_blocks.max_legs_per_block', 8));
+    }
+
+    /**
+     * 2026-11-29 (user): a suggested leg leaves on a round time, the next full step (leg_planning.round_minutes, 30 by
+     * default: 7:55 becomes 8:00, 8:10 becomes 8:30). Always rounded UP, so it never breaks the turnaround rule.
+     */
+    public static function roundUp(Carbon $time): Carbon
+    {
+        $step = max(1, (int) config('leg_planning.round_minutes', 30));
+        $minutes = $time->hour * 60 + $time->minute + ($time->second > 0 ? 1 : 0);
+        $rounded = (int) (ceil($minutes / $step) * $step);
+
+        return $time->copy()->startOfDay()->addMinutes($rounded);
     }
 
     /** @return list<array<string, mixed>> */

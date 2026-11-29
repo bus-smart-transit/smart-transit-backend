@@ -158,7 +158,8 @@ it('adds a bus with its operating hours, which are required', function () {
     $this->postJson('/api/operator/fleets', ['plate_number' => 'DS-104', 'seated_capacity' => 19, 'fleet_type' => 'public', 'operating_start_time' => '05:30', 'operating_end_time' => '21:30'])
         ->assertUnprocessable()
         ->assertJsonPath('errors.seated_capacity.0', 'A bus needs at least 20 seats.')
-        ->assertJsonValidationErrors(['body_no', 'vehicle_class']);
+        ->assertJsonValidationErrors(['vehicle_class'])
+        ->assertJsonMissingValidationErrors('body_no'); // 2026-11-29 (user): given automatically when left out
     $this->postJson('/api/operator/fleets', $base + ['plate_number' => 'DS-105', 'standing_capacity' => 5, 'operating_start_time' => '05:30', 'operating_end_time' => '21:30'])
         ->assertUnprocessable()->assertJsonPath('errors.standing_capacity.0', 'Standing passengers are not allowed.');
 

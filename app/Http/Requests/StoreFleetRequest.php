@@ -23,7 +23,8 @@ class StoreFleetRequest extends FormRequest
             'bus_company_name' => ['nullable', 'string', 'max:100', 'regex:'.self::LABEL_PATTERN],
             // 2026-11-23 (advisor): body number, class, seats (at least booking.min_bus_seats) and operating hours are
             // required. Standing places are not allowed (TripCapacity::standingAllowed), so none is asked for.
-            'body_no' => ['required', 'string', 'max:30', 'regex:'.self::LABEL_PATTERN],
+            // 2026-11-29 (user): left out, the bus gets the next automatic body number (BodyNumber).
+            'body_no' => ['nullable', 'string', 'max:30', 'regex:'.self::LABEL_PATTERN],
             'seated_capacity' => ['required', 'integer', 'min:'.self::minSeats(), 'max:100'],
             'standing_capacity' => TripCapacity::standingAllowed() ? 'nullable|integer|min:0' : 'nullable|integer|in:0',
             'fleet_type' => 'required|in:public,private',

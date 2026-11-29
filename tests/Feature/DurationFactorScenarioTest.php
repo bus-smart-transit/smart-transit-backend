@@ -53,6 +53,8 @@ function dfsPlan($test, array $f, string $date, string $first): array
 }
 
 beforeEach(function () {
+    // 2026-11-29: these check the exact travel-time arithmetic, so suggested legs are not rounded to the half hour here.
+    config(['leg_planning.round_minutes' => 1]);
     Carbon::setTestNow(Carbon::parse('2026-10-04 07:00:00', 'Asia/Manila'));
     config(['leg_planning.max_factor' => 5, 'shift_blocks.terminal_turnaround_buffer_minutes' => 30]);
 });

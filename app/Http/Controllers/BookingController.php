@@ -57,6 +57,8 @@ class BookingController extends Controller
             'trips_per_page' => (int) config('booking.trips_per_page'),
             // Batch 54 (user): the trips page's bus type filter (from config/fares.php, nothing named here).
             'bus_types' => collect(VehicleClass::all())->map(fn ($label, $key) => ['key' => $key, 'label' => $label])->values()->all(),
+            // 2026-11-29 (user): the companies for the trips lists' Bus company search (autocomplete).
+            'companies' => $this->bookingStopsService->companies(),
         ];
 
         return $this->success($result, 'Booking stops retrieved successfully');
@@ -98,6 +100,7 @@ class BookingController extends Controller
             'date' => $journey['date'],
             'seat_type' => $data['seat_type'] ?? null,
             'vehicle_class' => $data['bus_type'] ?? null,
+            'company_id' => isset($data['company']) ? (int) $data['company'] : null,
         ], (int) ($data['page'] ?? 1), isset($data['per_page']) ? (int) $data['per_page'] : null);
 
         $areaInfo = $area !== null ? ['level' => $area['level'], 'name' => $area['name'], 'stops' => count($area['stop_ids'])] : null;

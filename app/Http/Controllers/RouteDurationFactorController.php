@@ -141,6 +141,7 @@ class RouteDurationFactorController extends Controller
             $data['scheduled_date'],
             $data['first_departure_time'],
             isset($data['leg_count']) ? (int) $data['leg_count'] : null,
+            isset($data['start_leg']) ? (int) $data['start_leg'] - 1 : 0,
         );
 
         return $this->success($plan, 'Leg times suggested');

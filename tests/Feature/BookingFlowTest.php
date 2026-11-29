@@ -1,5 +1,6 @@
 <?php
 
+use App\Models\Company;
 use App\Models\FareRule;
 use App\Models\Fleet;
 use App\Models\FleetRoute;
@@ -279,6 +280,8 @@ it('tells the date picker today in Manila and the booking window', function () u
         'trips_per_page' => (int) config('booking.trips_per_page'),
         // Batch 54: the trips page's bus type filter, from config/fares.php.
         'bus_types' => collect(config('fares.vehicle_classes'))->map(fn ($label, $key) => ['key' => $key, 'label' => $label])->values()->all(),
+        // 2026-11-29: the Bus company search's list (this fixture's bus has no company).
+        'companies' => [],
     ]);
 });
 
@@ -472,4 +475,26 @@ it('lists a trip that is boarding today with no From, with only a To, by area, a
         ->and($ids(['to' => $stops['E4']->stop_code]))->toBe([$trip->trip_id])
         ->and($ids(['from' => $stops['E2']->stop_code]))->toBe([$trip->trip_id])
         ->and($ids(['town' => 'Mati City']))->toBe([$trip->trip_id]);
+});
+
+// 2026-11-29 (user): two companies run the same road with their own stops at the same places. A search from one place
+// lists both; the Bus company search narrows the list to one; each trip says its company; the page gets the list.
+it('lists every company at a shared place and narrows to one company on request', function () use ($eastWest) {
+    [, $stopsA, $routeA, $operatorA] = bkRoute($eastWest, 'Company A Route');
+    [, , $routeB, $operatorB] = bkRoute($eastWest, 'Company B Route');
+    $companyA = Company::create(['company_name' => 'Alpha Lines'])->company_id;
+    $companyB = Company::create(['company_name' => 'Beta Star'])->company_id;
+    $routeA->fleet->forceFill(['company_id' => $companyA])->save();
+    $routeB->fleet->forceFill(['company_id' => $companyB])->save();
+    $tripA = bkTrip($routeA, $operatorA, '2026-10-04', '08:00');
+    $tripB = bkTrip($routeB, $operatorB, '2026-10-04', '09:00');
+    $search = fn (array $q) => $this->getJson('/api/booking/trips?'.http_build_query($q + ['date' => '2026-10-04', 'seat_type' => 'seated', 'from' => $stopsA['E2']->stop_code]))->assertSuccessful()->json('data.trips');
+
+    expect(array_column($search([]), 'trip_id'))->toBe([$tripA->trip_id, $tripB->trip_id])
+        ->and(array_column($search(['company' => $companyB]), 'trip_id'))->toBe([$tripB->trip_id])
+        ->and($search(['company' => $companyB])[0]['company_id'])->toBe($companyB)
+        ->and($search(['company' => $companyB])[0]['company_name'])->toBe('Beta Star');
+
+    $companies = $this->getJson('/api/booking/stops')->assertSuccessful()->json('data.meta.companies');
+    expect(array_column($companies, 'company_id'))->toEqualCanonicalizing([$companyA, $companyB]);
 });

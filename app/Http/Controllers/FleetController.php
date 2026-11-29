@@ -41,6 +41,17 @@ class FleetController extends Controller
         return $this->success($fleet, 'Fleet registered successfully');
     }
 
+    /** 2026-11-29 (user): the body number the Operator's next bus will get, shown on the Add bus form. */
+    public function nextBodyNumber(Request $request)
+    {
+        $staffProfile = $this->staffService->getStaffProfile($request->user());
+        if (! $staffProfile) {
+            return $this->error('Staff profile not found for this account.');
+        }
+
+        return $this->success(['body_no' => $this->fleetService->nextBodyNumber((int) $staffProfile->company_user_id)], 'Next body number');
+    }
+
     public function update(UpdateFleetRequest $request, int $fleetId)
     {
         // 2026-11-06: an Operator edits only a bus of their own company; its company label stays the company name.

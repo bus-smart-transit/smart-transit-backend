@@ -276,6 +276,8 @@ Route::prefix('operator')
         Route::get('fleet-routes', [FleetController::class, 'fleetRoutes']);
         Route::get('fleets/availability', [FleetController::class, 'availability'])->middleware('throttle:120,1,mgmt-fleets-availability'); // 2026-11-21 (user)
         Route::post('fleets', [FleetController::class, 'store'])->middleware('company.admin');
+        // 2026-11-29 (user): the automatic body number the next bus gets (shown on the Add bus form).
+        Route::get('fleets/next-body-number', [FleetController::class, 'nextBodyNumber'])->middleware('company.admin');
         Route::post('fleets/{fleetId}/routes', [FleetController::class, 'assignRoute'])->middleware('company.admin');
 
         // Fare rules

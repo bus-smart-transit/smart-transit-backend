@@ -73,7 +73,9 @@ class TripResolverService
         $area = isset($query['area_stop_ids']) ? array_values(array_map('intval', (array) $query['area_stop_ids'])) : null;
         // Batch 54 (user): only buses of one class (the trips page's Ordinary / Aircon filter).
         $vehicleClass = VehicleClass::normalize($query['vehicle_class'] ?? null);
-        $found = $this->eligibleOnDate($date, $originId, $destinationId, $seatType, $now, $timezone, $area, $vehicleClass);
+        // 2026-11-29 (user): only the buses of one company (the Bus company search).
+        $companyId = isset($query['company_id']) ? (int) $query['company_id'] : null;
+        $found = $this->eligibleOnDate($date, $originId, $destinationId, $seatType, $now, $timezone, $area, $vehicleClass, $companyId);
         $total = count($found);
         $lastPage = max(1, (int) ceil($total / $perPage));
         $page = max(1, min($page, $lastPage));
@@ -95,7 +97,7 @@ class TripResolverService
             'per_page' => $perPage,
             'total' => $total,
             'last_page' => $lastPage,
-            'next_available_date' => $total === 0 ? $this->nextAvailableDate($date, $originId, $destinationId, $seatType, $now, $timezone, $vehicleClass) : null,
+            'next_available_date' => $total === 0 ? $this->nextAvailableDate($date, $originId, $destinationId, $seatType, $now, $timezone, $vehicleClass, $companyId) : null,
             'message' => $total === 0 ? 'No departures match your journey on that date.' : null,
         ];
     }
@@ -105,14 +107,15 @@ class TripResolverService
      *
      * @return array<int, array>
      */
-    private function eligibleOnDate(Carbon $date, ?int $originId, ?int $destinationId, string $seatType, Carbon $now, string $timezone, ?array $area = null, ?string $vehicleClass = null): array
+    private function eligibleOnDate(Carbon $date, ?int $originId, ?int $destinationId, string $seatType, Carbon $now, string $timezone, ?array $area = null, ?string $vehicleClass = null, ?int $companyId = null): array
     {
         $from = $date->isSameDay($now) ? $now->copy() : $date->copy()->startOfDay();
         // Batch 49 item 2: a trip on the road is listed too ("Departed", or bookable from a stop still ahead).
-        $trips = Trip::with(['fleetRoute.fleet', 'fleetRoute.route'])
+        $trips = Trip::with(['fleetRoute.fleet.company', 'fleetRoute.route'])
             ->whereIn('status', ['scheduled', 'delayed', 'boarding', ...TripProgressService::RUNNING])
             ->whereDate('trip_date', $date->toDateString())
             ->when($vehicleClass, fn ($q) => $q->whereHas('fleetRoute.fleet', fn ($f) => $f->where('vehicle_class', $vehicleClass)))
+            ->when($companyId, fn ($q) => $q->whereHas('fleetRoute.fleet', fn ($f) => $f->where('company_id', $companyId)))
             ->get();
 
         $found = [];
@@ -151,7 +154,7 @@ class TripResolverService
     }
 
     /** The first date after `$date`, inside the booking window, that has an eligible departure. */
-    private function nextAvailableDate(Carbon $date, ?int $originId, ?int $destinationId, string $seatType, Carbon $now, string $timezone, ?string $vehicleClass = null): ?string
+    private function nextAvailableDate(Carbon $date, ?int $originId, ?int $destinationId, string $seatType, Carbon $now, string $timezone, ?string $vehicleClass = null, ?int $companyId = null): ?string
     {
         $last = BookingWindow::lastDate($now) ?? $now->copy()->startOfDay();
         $first = $date->copy()->startOfDay()->addDay();
@@ -164,6 +167,7 @@ class TripResolverService
             ->whereDate('trip_date', '>=', $first->toDateString())
             ->whereDate('trip_date', '<=', $last->toDateString())
             ->when($vehicleClass, fn ($q) => $q->whereHas('fleetRoute.fleet', fn ($f) => $f->where('vehicle_class', $vehicleClass)))
+            ->when($companyId, fn ($q) => $q->whereHas('fleetRoute.fleet', fn ($f) => $f->where('company_id', $companyId)))
             ->orderBy('trip_date')
             ->get();
 
@@ -315,6 +319,9 @@ class TripResolverService
             'destination' => $best['destination'] ?? null,
             'route_name' => $best['trip']->fleetRoute->route?->route_name,
             'bus_label' => BusLabel::for($best['trip']->fleetRoute->fleet),
+            // 2026-11-29 (user): the bus company, for the Bus company search.
+            'company_id' => $best['trip']->fleetRoute->fleet?->company_id !== null ? (int) $best['trip']->fleetRoute->fleet->company_id : null,
+            'company_name' => $best['trip']->fleetRoute->fleet?->company?->company_name,
             // Batch 54 (user): the bus's class for the trips page filter and card; null when the bus has none.
             'vehicle_class' => VehicleClass::normalize($best['trip']->fleetRoute->fleet?->vehicle_class),
             'vehicle_class_label' => VehicleClass::label(VehicleClass::normalize($best['trip']->fleetRoute->fleet?->vehicle_class)),

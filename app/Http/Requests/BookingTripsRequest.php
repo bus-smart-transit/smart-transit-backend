@@ -31,6 +31,8 @@ class BookingTripsRequest extends FormRequest
             'seat_type' => 'nullable|in:seated', // online booking is for seats; standing is sold on the bus
             // Batch 54 (user): the trips page's bus type filter (Ordinary or Aircon, the classes in config/fares.php).
             'bus_type' => 'nullable|string|in:'.implode(',', VehicleClass::keys()),
+            // 2026-11-29 (user): only the buses of one company (the trips lists' Bus company search).
+            'company' => 'nullable|integer|min:1',
             'page' => 'nullable|integer|min:1',
             'per_page' => 'nullable|integer|min:1|max:'.(int) config('booking.trips_max_per_page'),
         ];

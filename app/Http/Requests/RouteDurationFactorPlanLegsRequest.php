@@ -30,6 +30,8 @@ class RouteDurationFactorPlanLegsRequest extends FormRequest
             'service_type' => 'nullable|string|in:'.implode(',', ServiceType::ALL),
             // 2026-10-27 (§4.2): without leg_count the planner decides how many legs fit from the route's travel time.
             'leg_count' => 'nullable|integer|min:1|max:'.LegPlanningService::maxLegs(),
+            // 2026-11-29 (user): plan from this leg (1 = the first); its time is first_departure_time.
+            'start_leg' => 'nullable|integer|min:1|max:'.LegPlanningService::maxLegs(),
         ];
     }
 }

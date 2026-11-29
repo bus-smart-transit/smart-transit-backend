@@ -9,6 +9,7 @@ use App\Repositories\FleetRouteRepository;
 use App\Repositories\RouteRepository;
 use App\Repositories\StaffRepository;
 use App\Repositories\TripRepository;
+use App\Support\BodyNumber;
 use App\Support\BusLabel;
 use App\Support\CompanyScope;
 use App\Support\OperatingWindow;
@@ -52,6 +53,10 @@ class FleetService
         if ($company) {
             $payload['company_id'] = $company->company_id;
             $payload['bus_company_name'] = $company->company_name;
+        }
+        // 2026-11-29 (user): the body number is given automatically (B-0001, MS-0001) unless one was typed.
+        if (trim((string) ($payload['body_no'] ?? '')) === '') {
+            $payload['body_no'] = $this->nextBodyNumber($staffId);
         }
 
         return DB::transaction(function () use ($payload, $staffId, $capacity, $routes) {
@@ -117,6 +122,14 @@ class FleetService
         $fleet->fill($payload)->save();
 
         return $fleet->fresh();
+    }
+
+    /** 2026-11-29 (user): the body number the next bus of this staff member's company gets (BodyNumber). */
+    public function nextBodyNumber(int $staffId): string
+    {
+        $company = $this->companies->find((int) CompanyScope::companyIdOf($staffId));
+
+        return BodyNumber::next($company?->company_name, $company ? $this->fleetRepository->bodyNumbersOfCompany((int) $company->company_id) : []);
     }
 
     /** Batch 46 step 2: an Operator lists their company's buses; null (the Admin) lists every active bus. */

@@ -16,4 +16,8 @@ return [
     // The read-only duration report proposes a measured factor for a route, direction and hour only when it has at
     // least this many completed legs behind it; below that it says "not enough data" and proposes nothing.
     'report_min_samples' => (int) env('DURATION_REPORT_MIN_SAMPLES', 10),
+
+    // 2026-11-29 (user): a suggested leg (after the first) leaves on the next full step of this many minutes, rounded
+    // up: 30 gives times like 7:30 and 8:00. 1 turns the rounding off.
+    'round_minutes' => (int) env('LEG_PLAN_ROUND_MINUTES', 30),
 ];

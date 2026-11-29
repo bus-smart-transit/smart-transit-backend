@@ -75,6 +75,8 @@ function lplBlock($test, array $f, array $times)
 }
 
 beforeEach(function () {
+    // 2026-11-29: these check the exact travel-time arithmetic, so suggested legs are not rounded to the half hour here.
+    config(['leg_planning.round_minutes' => 1]);
     Carbon::setTestNow(Carbon::parse('2026-10-04 07:00:00', 'Asia/Manila'));
     config(['shift_blocks.terminal_turnaround_buffer_minutes' => 30, 'shift_blocks.max_legs_per_block' => 8, 'leg_planning.report_min_samples' => 10]);
 });
@@ -218,4 +220,27 @@ it('does not move a leg that has started boarding, or another Operator\'s leg', 
     app('auth')->forgetGuards();
     $other = lplStaff('operator');
     $this->actingAs($other)->patchJson("/api/operator/shift-blocks/{$block['shift_block_id']}/legs/{$block['legs'][1]['trip_id']}", ['departure_time' => '07:30'])->assertForbidden();
+});
+
+it('rounds each suggested leg up to the half hour (2026-11-29, user), never earlier than the turnaround allows', function () {
+    config(['leg_planning.round_minutes' => 30]);
+    $f = lplFixture(40);
+
+    $plan = lplPlan($this, $f, '07:00', ['leg_count' => 4]);
+
+    // 07:00 + 40 + 30 = 08:10, rounded up to 08:30; 08:30 + 70 = 09:40 -> 10:00; 10:00 + 70 = 11:10 -> 11:30.
+    expect(array_column($plan['legs'], 'suggested_departure'))->toBe(['07:00', '08:30', '10:00', '11:30']);
+    $ok = lplBlock($this, $f, array_column($plan['legs'], 'suggested_departure'));
+    $ok->assertSuccessful();
+});
+
+it('plans from a later leg: numbers and directions continue from it (2026-11-29, user)', function () {
+    config(['leg_planning.round_minutes' => 30]);
+    $f = lplFixture(40);
+
+    $plan = lplPlan($this, $f, '09:00', ['start_leg' => 2, 'leg_count' => 3]);
+
+    expect(array_column($plan['legs'], 'leg_index'))->toBe([2, 3, 4])
+        ->and(array_column($plan['legs'], 'direction'))->toBe(['reverse', 'outbound', 'reverse'])
+        ->and(array_column($plan['legs'], 'suggested_departure'))->toBe(['09:00', '10:30', '12:00']);
 });
