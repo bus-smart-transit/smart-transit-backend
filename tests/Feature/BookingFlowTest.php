@@ -1,5 +1,6 @@
 <?php
 
+use App\Models\Company;
 use App\Models\FareRule;
 use App\Models\Fleet;
 use App\Models\FleetRoute;
@@ -279,6 +280,8 @@ it('tells the date picker today in Manila and the booking window', function () u
         'trips_per_page' => (int) config('booking.trips_per_page'),
         // Batch 54: the trips page's bus type filter, from config/fares.php.
         'bus_types' => collect(config('fares.vehicle_classes'))->map(fn ($label, $key) => ['key' => $key, 'label' => $label])->values()->all(),
+        // 2026-11-29: the Bus company search's list (this fixture's bus has no company).
+        'companies' => [],
     ]);
 });
 
@@ -418,7 +421,7 @@ it('returns the booking window from one place, and a config change moves it', fu
     bkRoute($eastWest);
 
     $window = $this->getJson('/api/booking/window')->assertSuccessful()->json('data');
-    expect($window)->toBe(['today' => '2026-10-04', 'max_advance_days' => 30, 'last_bookable_date' => '2026-11-03', 'transaction_fee_rates' => ['gcash' => 2.4976, 'maya' => 2.0048], 'max_seats_per_purchase' => 20, 'priority_types' => [['key' => 'senior', 'label' => 'Senior citizen'], ['key' => 'pwd', 'label' => 'Person with disability'], ['key' => 'pregnant', 'label' => 'Pregnant']], 'priority_seats_per_bus' => 4, 'baggage_percent' => 50]); // the fee: Batch 75; the limit: Batch 49; priority and baggage: Batch 76
+    expect($window)->toBe(['today' => '2026-10-04', 'max_advance_days' => 30, 'last_bookable_date' => '2026-11-03', 'transaction_fee_rates' => ['gcash' => 2.4976, 'maya' => 2.0048], 'max_seats_per_purchase' => 20, 'priority_types' => [['key' => 'senior', 'label' => 'Senior citizen'], ['key' => 'pwd', 'label' => 'Person with disability'], ['key' => 'pregnant', 'label' => 'Pregnant']], 'priority_seats_per_bus' => 4, 'baggage_paid_on_board' => true]); // the fee: Batch 75; the limit: Batch 49; priority: Batch 76; baggage paid on board: 2026-11-25
 
     $meta = $this->getJson('/api/booking/stops')->assertSuccessful()->json('data.meta');
     expect($meta['last_bookable_date'])->toBe('2026-11-03');
@@ -458,4 +461,40 @@ it('moves the last bookable day with Manila midnight, not UTC', function () use 
     expect($this->getJson('/api/booking/window')->json('data.last_bookable_date'))->toBe('2026-11-04');
     $this->getJson('/api/booking/resolve?'.http_build_query($q + ['date' => '2026-11-04']))->assertSuccessful();
     $this->getJson('/api/booking/resolve?'.http_build_query($q + ['date' => '2026-11-05']))->assertStatus(422);
+});
+
+// 2026-11-27 (user): today's Available trips with no From must list a trip of today that has not left yet, also while
+// it is boarding (before its time), with only a To, and by area; the same trip is listed when a From is chosen.
+it('lists a trip that is boarding today with no From, with only a To, by area, and with a From', function () use ($eastWest) {
+    [, $stops, $fleetRoute, $operator] = bkRoute($eastWest);
+    $trip = bkTrip($fleetRoute, $operator, '2026-10-04', '07:20');
+    $trip->update(['status' => 'boarding', 'boarding_at' => now()]);
+    $ids = fn (array $q) => array_column($this->getJson('/api/booking/trips?'.http_build_query($q + ['date' => '2026-10-04', 'seat_type' => 'seated']))->assertSuccessful()->json('data.trips'), 'trip_id');
+
+    expect($ids([]))->toBe([$trip->trip_id])
+        ->and($ids(['to' => $stops['E4']->stop_code]))->toBe([$trip->trip_id])
+        ->and($ids(['from' => $stops['E2']->stop_code]))->toBe([$trip->trip_id])
+        ->and($ids(['town' => 'Mati City']))->toBe([$trip->trip_id]);
+});
+
+// 2026-11-29 (user): two companies run the same road with their own stops at the same places. A search from one place
+// lists both; the Bus company search narrows the list to one; each trip says its company; the page gets the list.
+it('lists every company at a shared place and narrows to one company on request', function () use ($eastWest) {
+    [, $stopsA, $routeA, $operatorA] = bkRoute($eastWest, 'Company A Route');
+    [, , $routeB, $operatorB] = bkRoute($eastWest, 'Company B Route');
+    $companyA = Company::create(['company_name' => 'Alpha Lines'])->company_id;
+    $companyB = Company::create(['company_name' => 'Beta Star'])->company_id;
+    $routeA->fleet->forceFill(['company_id' => $companyA])->save();
+    $routeB->fleet->forceFill(['company_id' => $companyB])->save();
+    $tripA = bkTrip($routeA, $operatorA, '2026-10-04', '08:00');
+    $tripB = bkTrip($routeB, $operatorB, '2026-10-04', '09:00');
+    $search = fn (array $q) => $this->getJson('/api/booking/trips?'.http_build_query($q + ['date' => '2026-10-04', 'seat_type' => 'seated', 'from' => $stopsA['E2']->stop_code]))->assertSuccessful()->json('data.trips');
+
+    expect(array_column($search([]), 'trip_id'))->toBe([$tripA->trip_id, $tripB->trip_id])
+        ->and(array_column($search(['company' => $companyB]), 'trip_id'))->toBe([$tripB->trip_id])
+        ->and($search(['company' => $companyB])[0]['company_id'])->toBe($companyB)
+        ->and($search(['company' => $companyB])[0]['company_name'])->toBe('Beta Star');
+
+    $companies = $this->getJson('/api/booking/stops')->assertSuccessful()->json('data.meta.companies');
+    expect(array_column($companies, 'company_id'))->toEqualCanonicalizing([$companyA, $companyB]);
 });

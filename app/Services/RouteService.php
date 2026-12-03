@@ -8,9 +8,13 @@ use App\Repositories\RouteGeometryRepository;
 use App\Repositories\RouteRepository;
 use App\Repositories\RouteStopRepository;
 use App\Repositories\StopRepository;
+use App\Repositories\TicketRepository;
 use App\Support\CompanyScope;
 use App\Support\Geo\GeoLine;
+use App\Support\RouteColor;
+use App\Support\RouteName;
 use App\Support\StopSpacing;
+use Illuminate\Support\Carbon;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Validation\ValidationException;
@@ -23,12 +27,39 @@ class RouteService
         private StopRepository $stopRepository,
         private RouteGeometryRepository $geometryRepository,
         private RouteGeometryGenerator $geometryGenerator,
+        private TicketRepository $ticketRepository,
     ) {}
 
-    // $payload = ['origin','destination','route_name']
+    /**
+     * $payload = ['origin', 'destination', 'route_name'?]. 2026-11-20 (user): without a name, the route is named from its
+     * origin and destination (RouteName::from), so the Operator types each place once.
+     */
     public function createRoute(array $payload): object
     {
+        $this->assertNotDuplicate(isset($payload['company_id']) ? (int) $payload['company_id'] : null, (string) $payload['origin'], (string) $payload['destination']);
+        $name = trim((string) ($payload['route_name'] ?? ''));
+        $payload['route_name'] = $name !== '' ? $name : RouteName::from((string) $payload['origin'], (string) $payload['destination']);
+        $payload['color'] = RouteColor::nextFree($this->routeRepository->usedColors()); // 2026-11-21 (user): never a colour in use
+
         return $this->routeRepository->create($payload);
+    }
+
+    /**
+     * 2026-11-23 (advisor): a company may not have the same road twice, in either direction (RouteName::endsKey).
+     *
+     * @throws ValidationException
+     */
+    private function assertNotDuplicate(?int $companyId, string $origin, string $destination, ?int $exceptRouteId = null): void
+    {
+        $key = RouteName::endsKey($origin, $destination);
+        $same = $this->routeRepository->endsForCompany($companyId)->first(
+            fn (Route $route) => (int) $route->route_id !== $exceptRouteId
+                && RouteName::endsKey((string) $route->origin, (string) $route->destination) === $key
+        );
+        if ($same) {
+            $name = $same->route_name ?: RouteName::from((string) $same->origin, (string) $same->destination);
+            throw ValidationException::withMessages(['origin' => ["This route already exists as {$name}. Its schedules run both ways."]]);
+        }
     }
 
     public function listRoutes(?User $user = null): object
@@ -87,6 +118,7 @@ class RouteService
 
                 return [
                     'stop_id' => $rs->stop_id,
+                    'stop_code' => $rs->stop?->stop_code, // 2026-11-20: the route page links "Trips from here"
                     'stop_name' => $rs->stop?->stop_name,
                     'municipality' => $rs->stop?->municipality,
                     'latitude' => $latitude,
@@ -279,6 +311,58 @@ class RouteService
         $this->routeRepository->delete($routeId);
     }
 
+    /**
+     * 2026-11-20 (user): the Company Admin renames a route or changes its origin and destination labels.
+     *
+     * @param  array{route_name?: string, origin?: string, destination?: string}  $changes
+     */
+    public function updateRoute(int $routeId, array $changes): ?Route
+    {
+        $changes = array_map(fn ($value) => trim((string) $value), array_intersect_key($changes, array_flip(['route_name', 'origin', 'destination'])));
+        if (isset($changes['origin']) || isset($changes['destination'])) {
+            $current = $this->routeRepository->findById($routeId);
+            if ($current) {
+                $this->assertNotDuplicate(
+                    $current->company_id !== null ? (int) $current->company_id : null,
+                    $changes['origin'] ?? (string) $current->origin,
+                    $changes['destination'] ?? (string) $current->destination,
+                    $routeId,
+                );
+            }
+        }
+        if ($changes !== []) {
+            $this->routeRepository->update($routeId, $changes);
+        }
+
+        return $this->routeRepository->findById($routeId);
+    }
+
+    /**
+     * 2026-11-20 (user): the Company Admin changes the order of a route's stops. Every stop of the route must be listed
+     * once. Refused while upcoming trips of the route have tickets still to be used (their passengers' stops would
+     * move). Like adding or removing a stop, the route line and the stop distances are then drawn again (queued).
+     *
+     * @param  array<int, int>  $routeStopIds
+     *
+     * @throws ValidationException
+     */
+    public function reorderStops(int $routeId, array $routeStopIds): void
+    {
+        $current = $this->routeStopRepository->getOrderedStops($routeId)->pluck('id')->map(fn ($id) => (int) $id)->sort()->values()->all();
+        $given = collect($routeStopIds)->map(fn ($id) => (int) $id)->sort()->values()->all();
+        if ($current !== $given) {
+            throw ValidationException::withMessages(['route_stop_ids' => ['List every stop of this route once, in the new order.']]);
+        }
+        $today = Carbon::now(config('app.timezone', 'Asia/Manila'))->toDateString();
+        $busy = $this->ticketRepository->upcomingTripsWithTicketsOnRoute($routeId, $today);
+        if ($busy > 0) {
+            throw ValidationException::withMessages(['route_stop_ids' => [($busy === 1 ? '1 upcoming trip of this route already has' : "{$busy} upcoming trips of this route already have").' tickets sold, so its stop order cannot change now. Change it after those trips run or are cancelled.']]);
+        }
+
+        $this->routeStopRepository->reorder($routeId, array_map('intval', $routeStopIds));
+        $this->geometryGenerator->queueRegeneration($routeId);
+    }
+
     public function removeStopFromRoute(int $routeId, int $routeStopId): bool
     {
         $deleted = $this->routeStopRepository->delete($routeStopId);
@@ -362,5 +446,11 @@ class RouteService
         $c = 2 * atan2(sqrt($a), sqrt(1 - $a));
 
         return $earthRadiusKm * $c;
+    }
+
+    /** Phase 4 (2026-11-19): a route's custom drop-off settings, as stored. */
+    public function customDropoffSettings(int $routeId): ?Route
+    {
+        return $this->routeRepository->customDropoffSettings($routeId);
     }
 }

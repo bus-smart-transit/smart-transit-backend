@@ -40,23 +40,20 @@ class OccupancyService
         }
 
         $fleet = $trip->fleetRoute->fleet;
-        $seatedCapacity = $fleet->seated_capacity ?? 0;
-        $standingCapacity = $fleet->standing_capacity ?? 0;
-        $totalCapacity = $fleet->capacity ?? ($seatedCapacity + $standingCapacity);
 
         // Get boarded ticket counts by seat type
         $seatedBoarded = $this->ticketRepository->countBoardedByType($tripId, 'seated');
         $standingBoarded = $this->ticketRepository->countBoardedByType($tripId, 'standing');
         $totalBoarded = $seatedBoarded + $standingBoarded;
 
-        // Check capacity status
-        $seatedPercentage = $seatedCapacity > 0 ? ($seatedBoarded / $seatedCapacity) * 100 : 0;
-        $standingPercentage = $standingCapacity > 0 ? ($standingBoarded / $standingCapacity) * 100 : 0;
-        $totalPercentage = $totalCapacity > 0 ? ($totalBoarded / $totalCapacity) * 100 : 0;
-
         // Batch 27 Part 2, Task 5: capacity, occupied and "full" come from the ONE definition the sale block
         // uses (tickets sold). Boarded counts stay for the manifest and never decide a sale.
         $summary = TripCapacity::summary($trip, ['seated' => $seatedBoarded, 'standing' => $standingBoarded]);
+        // 2026-11-24: the capacity shown is TripCapacity's too. With standing not sold (booking.allow_standing off) a bus
+        // holds its seats; fleets.capacity still includes the old standing places, so it is never read here.
+        $seatedCapacity = (int) $summary['capacity']['seated'];
+        $standingCapacity = (int) $summary['capacity']['standing'];
+        $totalCapacity = (int) $summary['capacity']['total'];
         $capacityStatus = $this->getCapacityStatus($summary['utilization_percentage']);
 
         return [
@@ -223,8 +220,10 @@ class OccupancyService
 
         // Batch 75: each passenger's discount claimed online, for the Chauffeur's "Review discount" button.
         $claims = app(DiscountClaimService::class)->presentForTickets($passengers->pluck('ticket_id')->map(fn ($id) => (int) $id)->all());
+        // 2026-11-25 (user): the baggage each passenger has paid on board (not voided).
+        $baggagePaid = app(BaggageChargeService::class)->presentForTickets($passengers->pluck('ticket_id')->map(fn ($id) => (int) $id)->all());
 
-        $rows = $passengers->map(function ($ticket) use ($payloadStopNames, $legContext, $claims) {
+        $rows = $passengers->map(function ($ticket) use ($payloadStopNames, $legContext, $claims, $baggagePaid) {
             $matchedItem = $this->matchPaymentItemForTicket($ticket);
             $payloadOriginId = isset($matchedItem['origin_stop_id']) ? (int) $matchedItem['origin_stop_id'] : null;
             $payloadDestinationId = isset($matchedItem['destination_stop_id']) ? (int) $matchedItem['destination_stop_id'] : null;
@@ -277,6 +276,9 @@ class OccupancyService
                 'priority_type' => $ticket->priority_type,
                 'priority_label' => PriorityBoarding::label($ticket->priority_type),
                 'baggage' => (bool) $ticket->has_baggage,
+                'baggage_count' => (int) $ticket->baggage_count,
+                'baggage_charges' => $baggagePaid[(int) $ticket->ticket_id] ?? [],
+                'baggage_paid' => round(collect($baggagePaid[(int) $ticket->ticket_id] ?? [])->sum('amount'), 2),
                 // 2026-10-27 (§7): which destination group this passenger gets off with.
                 'destination_stop_id' => $ticket->destination_stop_id !== null ? (int) $ticket->destination_stop_id : $payloadDestinationId,
                 'destination_key' => DropOffGroups::key(
@@ -334,7 +336,10 @@ class OccupancyService
     }
 
     /**
-     * Record passenger alighting (mark as alighted, not removed yet)
+     * Record passenger alighting (mark as alighted, not removed yet).
+     *
+     * 2026-11-26 (user): the passenger's seat is given back, so it can be sold again (online from a stop the bus has not
+     * passed, or on the bus). trips.current_*_capacity is the seats taken now; the tickets sold are counted from tickets.
      */
     public function recordAlighting(int $ticketId, ?int $tripId = null): void
     {
@@ -351,7 +356,9 @@ class OccupancyService
             ]);
         }
 
-        $this->ticketRepository->markAlighted($ticketId);
+        if ($this->ticketRepository->markAlighted($ticketId)) {
+            app(TripService::class)->releaseBoarding((int) $ticket->trip_id, (string) $ticket->seat_type);
+        }
     }
 
     /**

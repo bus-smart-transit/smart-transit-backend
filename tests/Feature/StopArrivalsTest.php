@@ -101,3 +101,43 @@ it('gives the timetable time beside the estimate and flags a bus running behind 
 it('answers 404 for an unknown stop', function () {
     $this->getJson('/api/stops/no-such-stop/arrivals')->assertNotFound();
 });
+
+// 2026-11-20 (user): a bus due after the next few hours is not dropped; it is listed apart as "Later today".
+it('lists buses due later today apart from the next few hours, and nothing from tomorrow', function () {
+    $f = saFixture();
+    ($f['trip'])('07:30'); // at C 07:50: within the window
+    ($f['trip'])('15:00'); // at C 15:20: later today
+    ($f['trip'])('21:50'); // at C 22:10: later today
+
+    $data = $this->getJson('/api/stops/'.$f['stops']['C']->stop_code.'/arrivals?limit=20')->assertOk()->json('data');
+
+    expect(collect($data['arrivals'])->pluck('eta_time')->all())->toBe(['07:50'])
+        ->and($data['total'])->toBe(1)
+        ->and(collect($data['later'])->pluck('eta_time')->all())->toBe(['15:20', '22:10'])
+        ->and($data['later_total'])->toBe(2);
+});
+
+// 2026-11-20 (user: one of two buses from the same terminal did not show): a delayed bus (its time has passed and it
+// has not left) is still coming to the stop, so it is listed.
+it('lists a delayed bus that has not left yet', function () {
+    $f = saFixture();
+    ($f['trip'])('06:55', 'delayed');
+    ($f['trip'])('07:30');
+
+    $data = $this->getJson('/api/stops/'.$f['stops']['A']->stop_code.'/arrivals?limit=20')->assertOk()->json('data');
+
+    expect($data['total'])->toBe(2)
+        ->and($data['arrivals'][0])->toMatchArray(['status' => 'delayed', 'eta_minutes' => 0, 'scheduled_time' => '06:55', 'late_by_minutes' => 5, 'delayed' => true]);
+});
+
+// 2026-12-03 (user): the stop card separates outbound and inbound buses, so each arrival says which way it runs.
+it('says whether each bus is outbound or inbound', function () {
+    $f = saFixture();
+    ($f['trip'])('07:05');
+    ($f['trip'])('07:00')->update(['leg_direction' => 'reverse']);
+
+    $arrivals = collect($this->getJson('/api/stops/'.$f['stops']['C']->stop_code.'/arrivals?limit=10')->assertOk()->json('data.arrivals'));
+
+    expect($arrivals->map(fn ($a) => [$a['direction'], $a['destination']])->all())
+        ->toEqualCanonicalizing([['outbound', 'Sa Stop E'], ['inbound', 'Sa Stop A']]);
+});

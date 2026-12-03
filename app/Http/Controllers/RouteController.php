@@ -3,14 +3,15 @@
 namespace App\Http\Controllers;
 
 use App\Http\Requests\AddRouteStopRequest;
+use App\Http\Requests\ReorderRouteStopsRequest;
 use App\Http\Requests\RouteFareTableRequest;
 use App\Http\Requests\StoreRouteRequest;
 use App\Http\Requests\UpdateRouteCustomDropoffRequest;
+use App\Http\Requests\UpdateRouteRequest;
 use App\Http\Requests\UpdateRouteStopExpressRequest;
 use App\Http\Requests\UpdateRouteStopTypeRequest;
 use App\Models\Route;
-use App\Repositories\FleetRouteRepository;
-use App\Services\FleetService;
+use App\Services\AuditLogger;
 use App\Services\RouteFareTableService;
 use App\Services\RouteGeometryGenerator;
 use App\Services\RouteService;
@@ -41,17 +42,19 @@ class RouteController extends Controller
      * Batch 75 (panel, 2026-11-15): GET operator/routes/{routeId}/fares - the fares from one stop to every later stop
      * for one of the company's buses on this route, as passengers are charged them.
      */
-    public function fareTable(RouteFareTableRequest $request, int $routeId, FleetService $fleets, FleetRouteRepository $fleetRoutes, RouteFareTableService $table)
+    public function fareTable(RouteFareTableRequest $request, int $routeId, RouteFareTableService $table)
     {
         if (! $this->routeService->getRouteWithStops($routeId, $request->user())) {
             return $this->error('Route not found.', 404);
         }
-        $fleetRouteId = (int) $request->validated('fleet_route_id');
-        $fleets->assertFleetRouteOfCompany((int) $request->user()?->companyProfile?->company_user_id, $fleetRouteId);
-        $fleetRoute = $fleetRoutes->findWithRoute($fleetRouteId);
-        if (! $fleetRoute || (int) $fleetRoute->route_id !== $routeId) {
-            return $this->error('That bus does not run this route.', 422);
-        }
+        // 2026-11-21 (user): which bus on this route is RouteFareTableService::busOnRoute's (any company bus, or a row).
+        $fleetRoute = $table->busOnRoute(
+            (int) $request->user()?->companyProfile?->company_user_id,
+            $request->user()?->role === 'admin',
+            $routeId,
+            $request->validated('fleet_id') ? (int) $request->validated('fleet_id') : null,
+            $request->validated('fleet_route_id') ? (int) $request->validated('fleet_route_id') : null,
+        );
         $origin = $request->validated('origin_stop_id');
 
         return $this->success(
@@ -115,6 +118,31 @@ class RouteController extends Controller
     }
 
     // Operator/admin: stop_type is editable per route stop.
+    /** 2026-11-20 (user): PATCH operator/routes/{id}: rename a route or change its origin and destination labels. */
+    public function update(UpdateRouteRequest $request, int $routeId)
+    {
+        if ($denied = $this->ownRouteOr404($request, $routeId)) {
+            return $denied;
+        }
+        $route = $this->routeService->updateRoute($routeId, $request->validated());
+        AuditLogger::log('route.update', 'Route', $routeId, $request->validated());
+
+        return $this->success($route, 'Route updated');
+    }
+
+    /** 2026-11-20 (user): PUT operator/routes/{id}/stops/order: the route's stops in a new order. */
+    public function reorderStops(ReorderRouteStopsRequest $request, int $routeId)
+    {
+        if ($denied = $this->ownRouteOr404($request, $routeId)) {
+            return $denied;
+        }
+        $order = $request->validated('route_stop_ids');
+        $this->routeService->reorderStops($routeId, $order);
+        AuditLogger::log('route.reorder_stops', 'Route', $routeId, ['route_stop_ids' => $order]);
+
+        return $this->success($this->routeService->getRouteWithStops($routeId, $request->user()), 'Stop order saved. The route line is being drawn again.');
+    }
+
     public function updateStopType(UpdateRouteStopTypeRequest $request, int $routeId, int $routeStopId)
     {
         if ($denied = $this->ownRouteOr404($request, $routeId)) {
@@ -153,7 +181,7 @@ class RouteController extends Controller
         $updated = $mode !== null
             ? $this->routeService->setCustomDropoffMode($routeId, (string) $mode)
             : $this->routeService->setAllowCustomDropoff($routeId, (bool) $request->validated('allow_custom_dropoff'));
-        $route = $updated ? Route::where('route_id', $routeId)->first(['route_id', 'allow_custom_dropoff', 'custom_dropoff_mode']) : null;
+        $route = $updated ? $this->routeService->customDropoffSettings($routeId) : null;
 
         return $route
             ? $this->success(['allow_custom_dropoff' => (bool) $route->allow_custom_dropoff, 'custom_dropoff_mode' => $route->custom_dropoff_mode], 'Custom drop-off setting updated')

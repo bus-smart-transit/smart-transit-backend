@@ -6,6 +6,7 @@ use App\Models\Payment;
 use App\Models\RewardTransaction;
 use App\Models\Ticket;
 use App\Models\Trip;
+use App\Models\TripStopAcknowledgement;
 use App\Services\RewardService;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
@@ -19,6 +20,60 @@ class ReportingRepository
         }
 
         return in_array(strtolower($status), ['paid', 'completed', 'success', 'succeeded'], true);
+    }
+
+    /**
+     * 2026-11-27 (production test): the fare refunded per payment, from refunds that SUCCEEDED, at the stored amount,
+     * the rule FinancialReportService uses. A refunded payment keeps its "paid" status, so it must be subtracted here.
+     *
+     * @param  array<int, int>  $paymentIds
+     * @return array<int, float> payment_id => refunded
+     */
+    private function refundedByPayment(array $paymentIds): array
+    {
+        if ($paymentIds === []) {
+            return [];
+        }
+
+        return DB::table('ticket_resolutions as res')
+            ->join('tickets', 'tickets.ticket_id', '=', 'res.ticket_id')
+            ->whereIn('tickets.payment_id', $paymentIds)
+            ->where('res.resolution', 'refund')
+            ->where('res.status', 'succeeded')
+            ->whereNotNull('res.amount')
+            ->groupBy('tickets.payment_id')
+            ->selectRaw('tickets.payment_id as payment_id, SUM(res.amount) as refunded')
+            ->pluck('refunded', 'payment_id')
+            ->map(fn ($value) => (float) $value)
+            ->all();
+    }
+
+    /** What a payment brought in after its refunds (never below zero). */
+    private function netAmount(Payment $payment, array $refunded): float
+    {
+        return max(0.0, (float) $payment->amount - ($refunded[$payment->payment_id] ?? 0.0));
+    }
+
+    /**
+     * 2026-11-27 (production test): passengers carried per trip, the tickets that boarded. `trips.total_occupancy` is the
+     * seats taken NOW, and seats are given back at drop-off, so a finished trip reads 0 there.
+     *
+     * @param  array<int, int>  $tripIds
+     * @return array<int, int> trip_id => passengers
+     */
+    private function carriedByTrip(array $tripIds): array
+    {
+        if ($tripIds === []) {
+            return [];
+        }
+
+        return Ticket::whereIn('trip_id', $tripIds)
+            ->whereNotNull('boarded_at')
+            ->groupBy('trip_id')
+            ->selectRaw('trip_id, COUNT(*) as carried')
+            ->pluck('carried', 'trip_id')
+            ->map(fn ($value) => (int) $value)
+            ->all();
     }
 
     /**
@@ -38,12 +93,15 @@ class ReportingRepository
                 ->whereIn('trip_id', $fleetTripIds);
         })->whereIn('status', ['paid', 'completed', 'success', 'succeeded'])->get();
 
-        $totalRevenue = $payments->sum('amount');
-        $onlineRevenue = $payments->where('payment_method', 'online')->sum('amount');
-        $onsiteRevenue = $payments->where('payment_method', 'cash')->sum('amount');
+        $refunded = $this->refundedByPayment($payments->pluck('payment_id')->all());
+        $net = fn ($list) => $list->sum(fn (Payment $payment) => $this->netAmount($payment, $refunded));
+        $totalRevenue = $net($payments);
+        $onlineRevenue = $net($payments->where('payment_method', 'online'));
+        $onsiteRevenue = $net($payments->where('payment_method', 'cash'));
 
         $totalTickets = Ticket::whereIn('trip_id', $fleetTripIds)
             ->whereIn('payment_id', $payments->pluck('payment_id'))
+            ->where('status', '!=', 'refunded')
             ->distinct('ticket_id')
             ->count('ticket_id');
 
@@ -85,6 +143,7 @@ class ReportingRepository
             ->get();
 
         $routeData = [];
+        $refunded = $this->refundedByPayment($trips->flatMap->tickets->pluck('payment_id')->filter()->unique()->values()->all());
 
         foreach ($trips as $trip) {
             $routeId = $trip->fleetRoute->route_id;
@@ -116,11 +175,13 @@ class ReportingRepository
                 }
 
                 $paymentMap[$payment->payment_id] = $payment;
-                $routeData[$routeId]['total_tickets']++;
+                if ($ticket->status !== 'refunded') {
+                    $routeData[$routeId]['total_tickets']++;
+                }
             }
 
             foreach ($paymentMap as $payment) {
-                $amount = $payment->amount;
+                $amount = $this->netAmount($payment, $refunded);
                 $routeData[$routeId]['total_revenue'] += $amount;
 
                 if ($payment->payment_method === 'online') {
@@ -151,6 +212,8 @@ class ReportingRepository
 
         $gpsByTrip = $this->getGpsPointsForTrips($trips->pluck('trip_id')->all(), DB::getDriverName())
             ->groupBy('trip_id');
+        // 2026-11-21 (user): stops the Driver (or, for the demo, the GPS simulator) marked as reached also count.
+        $acksByTrip = app(TripStopAcknowledgementRepository::class)->forTrips($trips->pluck('trip_id')->all());
 
         $totalTrips = count($trips);
         $tripAdherences = [];
@@ -168,8 +231,11 @@ class ReportingRepository
             }
 
             $gpsPoints = $gpsByTrip->get($trip->trip_id, collect());
+            $acks = $acksByTrip->get($trip->trip_id, collect());
+            $ackedStopIds = $acks->pluck('stop_id')->map(fn ($id) => (int) $id)->flip();
+            $simulatedAcks = $acks->where('source', TripStopAcknowledgement::SOURCE_SIMULATOR)->count();
 
-            if ($gpsPoints->isEmpty()) {
+            if ($gpsPoints->isEmpty() && $acks->isEmpty()) {
                 // No GPS data — fall back to completion-based proxy
                 $tripAdherences[] = [
                     'trip_id' => $trip->trip_id,
@@ -185,7 +251,14 @@ class ReportingRepository
 
             // For each scheduled stop, find whether a GPS point came within PROXIMITY_METERS
             $stopsVisited = 0;
+            $stopsAcknowledged = 0;
             foreach ($stops as $stop) {
+                if ($ackedStopIds->has((int) $stop->stop_id)) {
+                    $stopsAcknowledged++;
+                    $stopsVisited++;
+
+                    continue;
+                }
                 $stopLat = (float) $stop->latitude;
                 $stopLng = (float) $stop->longitude;
 
@@ -211,9 +284,13 @@ class ReportingRepository
                 'status' => $trip->status,
                 'stops_scheduled' => $stopCount,
                 'stops_visited' => $stopsVisited,
+                'stops_acknowledged' => $stopsAcknowledged,
                 'stop_coverage_pct' => $coveragePct,
                 'gps_points' => $gpsPoints->count(),
-                'data_source' => 'gps',
+                'data_source' => $gpsPoints->isEmpty() ? 'acknowledged' : 'gps',
+                // Stops marked by the Super Admin's GPS simulator (demo), shown as "Simulated"; never presented as real driving.
+                'simulated' => $simulatedAcks > 0,
+                'simulated_acknowledgements' => $simulatedAcks,
             ];
         }
 
@@ -300,9 +377,10 @@ class ReportingRepository
         $peakOccupancy = 0;
         $minOccupancy = PHP_INT_MAX;
         $occupancyByHour = [];
+        $carried = $this->carriedByTrip($trips->pluck('trip_id')->all());
 
         foreach ($trips as $trip) {
-            $occupancy = $trip->total_occupancy;
+            $occupancy = $carried[$trip->trip_id] ?? 0;
             if ($occupancy > 0) {  // Only count trips with passengers
                 $totalOccupancy += $occupancy;
                 $peakOccupancy = max($peakOccupancy, $occupancy);
@@ -314,7 +392,7 @@ class ReportingRepository
             }
         }
 
-        $tripsWithPassengers = count(array_filter($trips->pluck('total_occupancy')->toArray(), fn ($x) => $x > 0));
+        $tripsWithPassengers = count(array_filter($carried, fn ($x) => $x > 0));
         $averageOccupancy = $tripsWithPassengers > 0 ? $totalOccupancy / $tripsWithPassengers : 0;
 
         // Calculate average per hour
@@ -359,11 +437,13 @@ class ReportingRepository
         $totalOccupancy = 0;
         $completedTrips = 0;
         $activeTrips = 0;
+        $carried = $this->carriedByTrip($trips->pluck('trip_id')->all());
+        $refunded = $this->refundedByPayment($trips->flatMap->tickets->pluck('payment_id')->filter()->unique()->values()->all());
 
         foreach ($trips as $trip) {
             if ($trip->status === 'completed') {
                 $completedTrips++;
-                $totalOccupancy += $trip->total_occupancy;
+                $totalOccupancy += $carried[$trip->trip_id] ?? 0;
             } elseif (in_array($trip->status, ['boarding', 'departed'])) {
                 $activeTrips++;
             }
@@ -380,11 +460,13 @@ class ReportingRepository
                 }
 
                 $paymentMap[$payment->payment_id] = $payment;
-                $totalTickets++;
+                if ($ticket->status !== 'refunded') {
+                    $totalTickets++;
+                }
             }
 
             foreach ($paymentMap as $payment) {
-                $totalRevenue += $payment->amount;
+                $totalRevenue += $this->netAmount($payment, $refunded);
             }
         }
 
@@ -414,6 +496,7 @@ class ReportingRepository
 
         $channelData = [];
         $inScopePaymentIds = [];
+        $refunded = $this->refundedByPayment($trips->flatMap->tickets->pluck('payment_id')->filter()->unique()->values()->all());
 
         foreach ($trips as $trip) {
             $paymentMap = [];
@@ -441,7 +524,7 @@ class ReportingRepository
                     ];
                 }
 
-                $channelData[$channel]['total_amount'] += $payment->amount;
+                $channelData[$channel]['total_amount'] += $this->netAmount($payment, $refunded);
                 $channelData[$channel]['transaction_count']++;
                 $inScopePaymentIds[$payment->payment_id] = true;
             }

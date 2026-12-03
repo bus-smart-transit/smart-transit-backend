@@ -358,7 +358,12 @@ it('keeps a standalone trip as before: End Trip closes the driver shift, and a d
 
 it('repairs stale dev state by dry run first, and never touches started, completed or ticketed legs', function () {
     config(['shift_blocks.leg_location_rule_enabled' => false]);
+    // 2026-11-24: a schedule cannot be made for a past day any more, so the stale block is made on its own day (the
+    // test clock set back), then the clock returns to "today" (2026-10-04).
+    $today = Carbon::now();
+    Carbon::setTestNow(Carbon::parse('2026-10-01 05:00:00', 'Asia/Manila'));
     [$block, $legs, $crew] = bpBlock($this, 4, '2026-10-01'); // earlier than "today" (2026-10-04)
+    Carbon::setTestNow($today);
     $legs[0]->update(['status' => 'boarding']);
     $legs[1]->update(['status' => 'delayed']);
     $legs[2]->update(['status' => 'delayed']);
@@ -369,7 +374,9 @@ it('repairs stale dev state by dry run first, and never touches started, complet
     ConductorShiftLog::create(['conductor_company_user_id' => bpCid($crew['conductor']), 'trip_id' => $legs[0]->trip_id, 'fleet_id' => $legs[0]->fleetRoute->fleet_id, 'shift_date' => '2026-10-01', 'started_at' => now()->subDays(3)]);
 
     // A started block on another day is left whole.
+    Carbon::setTestNow(Carbon::parse('2026-10-02 05:00:00', 'Asia/Manila'));
     [$other, $otherLegs] = bpBlock($this, 2, '2026-10-02', ['operator' => $crew['operator'], 'driver' => bpStaff('driver'), 'conductor' => bpStaff('conductor')], $legs[0]->fleetRoute);
+    Carbon::setTestNow($today);
     $otherLegs[0]->update(['status' => 'departed']);
     $otherLegs[1]->update(['status' => 'delayed']);
 
@@ -407,4 +414,105 @@ it('says the leg order from data: the current leg is the first unfinished one', 
     $legs[1]->update(['status' => 'cancelled']);
     expect($svc->currentLeg($block->shift_block_id)->trip_id)->toBe($legs[2]->trip_id);
     expect($svc->pairingScopeTripId($legs[3]->trip_id))->toBe($legs[0]->trip_id);
+});
+
+// 2026-11-25 (production test): the Driver started a shift, the Operator cancelled the block and made a new one. The
+// old shift stayed open, so the Driver's screen skipped Start Shift on the new block while the Chauffeur's did not.
+it('closes the crew shift when the whole block is cancelled, so the next block starts with Start Shift', function () {
+    [$block, , $crew] = bpBlock($this, 2);
+    bpPair($this, $crew);
+    $this->actingAs($crew['driver'])->postJson('/api/driver/shift/start')->assertSuccessful();
+    $this->actingAs($crew['conductor'])->postJson('/api/conductor/shift/start')->assertSuccessful();
+
+    $this->actingAs($crew['operator'])->patchJson("/api/operator/shift-blocks/{$block->shift_block_id}/cancel")->assertSuccessful();
+
+    expect(DriverShiftLog::whereNull('ended_at')->count())->toBe(0);
+    expect(ConductorShiftLog::whereNull('ended_at')->count())->toBe(0);
+    expect(DriverShiftLog::first()->end_source)->toBe('shift_cancelled');
+
+    [, $newLegs] = bpBlock($this, 2, '2026-10-04', $crew);
+    $this->actingAs($crew['driver'])->getJson('/api/driver/shift/status')->assertJsonPath('data.has_open_shift', false);
+    $this->actingAs($crew['conductor'])->getJson('/api/conductor/shift/status')->assertJsonPath('data.has_open_shift', false);
+    bpPair($this, $crew);
+    $this->actingAs($crew['driver'])->postJson('/api/driver/shift/start')->assertSuccessful();
+    expect(DriverShiftLog::whereNull('ended_at')->value('trip_id'))->toBe($newLegs[0]->trip_id);
+});
+
+it('does not report a shift as started when its block was cancelled earlier and the log was left open', function () {
+    [, $legs, $crew] = bpBlock($this, 2);
+    bpPair($this, $crew);
+    $this->actingAs($crew['driver'])->postJson('/api/driver/shift/start')->assertSuccessful();
+    // A log left open by the old code: every leg is cancelled, the log is not.
+    Trip::whereIn('trip_id', $legs->pluck('trip_id'))->update(['status' => 'cancelled']);
+
+    $this->actingAs($crew['driver'])->getJson('/api/driver/shift/status')->assertJsonPath('data.has_open_shift', false);
+    expect(DriverShiftLog::first()->fresh()->end_source)->toBe('shift_cancelled');
+});
+
+it('keeps the shift open when a leg ran and the rest were cancelled: the crew still ends it', function () {
+    [, $legs, $crew] = bpBlock($this, 2);
+    bpPair($this, $crew);
+    $this->actingAs($crew['driver'])->postJson('/api/driver/shift/start')->assertSuccessful();
+    $this->actingAs($crew['conductor'])->postJson('/api/conductor/shift/start')->assertSuccessful();
+    bpRunLeg($this, $crew['driver'], $legs[0]);
+
+    $this->actingAs($crew['operator'])->patchJson("/api/operator/trips/{$legs[1]->trip_id}/cancel", ['reason' => 'Bus problem'])->assertSuccessful();
+
+    $this->actingAs($crew['driver'])->getJson('/api/driver/shift/status')->assertJsonPath('data.has_open_shift', true);
+    $this->actingAs($crew['conductor'])->getJson('/api/conductor/shift/status')->assertJsonPath('data.has_open_shift', true);
+});
+
+/** A paid online ticket on one leg (SAMPLE fare), with its own payment. */
+function bpPaidTicket(Trip $leg): Ticket
+{
+    $payment = Payment::create(['amount' => 35, 'payment_created' => now(), 'transaction_reference' => 'TXN-BP-'.Str::upper(Str::random(8)), 'payment_method' => 'online', 'payment_channel' => 'gcash', 'status' => 'paid', 'payment_uuid' => (string) Str::uuid(), 'is_valid' => true, 'items_payload' => []]);
+    $stops = app(RouteStopRepository::class)->getOrderedStopsForDirection($leg->fleetRoute->route_id, $leg->leg_direction);
+
+    return Ticket::create([
+        'fleet_route_id' => $leg->fleet_route_id, 'trip_id' => $leg->trip_id, 'payment_id' => $payment->payment_id, 'ticket_uuid' => (string) Str::uuid(),
+        'status' => 'valid', 'amount' => 35, 'distance_km' => 10, 'seat_type' => 'seated',
+        'origin_stop_id' => $stops->first()->stop_id, 'destination_stop_id' => $stops->last()->stop_id,
+    ]);
+}
+
+// 2026-11-27 (user): during the outbound leg, a ticket bought for the inbound leg of the same block must not board; it
+// boards once the inbound leg is the Chauffeur's current trip.
+it('refuses a ticket of the next leg while this leg is boarding, alone or in a group, and boards it on its own leg', function () {
+    [, $legs, $crew] = bpBlock($this, 2);
+    bpPair($this, $crew);
+    $this->actingAs($crew['driver'])->postJson('/api/driver/shift/start')->assertSuccessful();
+    $this->actingAs($crew['conductor'])->postJson('/api/conductor/shift/start')->assertSuccessful();
+    bpAtDeparture($legs[0]);
+    $this->actingAs($crew['driver'])->patchJson("/api/driver/trips/{$legs[0]->trip_id}/boarding")->assertSuccessful();
+
+    $inbound = bpPaidTicket($legs[1]->fresh('fleetRoute'));
+    $this->actingAs($crew['conductor'])->postJson('/api/conductor/tickets/scan', ['ticket_uuid' => $inbound->ticket_uuid])
+        ->assertStatus(422)->assertJsonFragment(['This ticket is for a different trip and cannot be scanned on your current trip.']);
+    $this->actingAs($crew['conductor'])->postJson('/api/conductor/tickets/scan-group', ['transaction_reference' => $inbound->payment->transaction_reference])
+        ->assertStatus(422);
+    expect($inbound->fresh()->status)->toBe('valid');
+
+    $outbound = bpPaidTicket($legs[0]->fresh('fleetRoute'));
+    $this->actingAs($crew['conductor'])->postJson('/api/conductor/tickets/scan', ['ticket_uuid' => $outbound->ticket_uuid])->assertSuccessful();
+
+    // The outbound leg ends; on the inbound leg the inbound ticket boards.
+    $this->actingAs($crew['driver'])->patchJson("/api/driver/trips/{$legs[0]->trip_id}/depart")->assertSuccessful();
+    bpAcknowledgeFinalStop($this, $crew['driver'], $legs[0]);
+    $this->actingAs($crew['driver'])->patchJson("/api/driver/trips/{$legs[0]->trip_id}/complete")->assertSuccessful();
+    bpAtDeparture($legs[1]);
+    $this->actingAs($crew['driver'])->patchJson("/api/driver/trips/{$legs[1]->trip_id}/boarding")->assertSuccessful();
+    $this->actingAs($crew['conductor'])->postJson('/api/conductor/tickets/scan', ['ticket_uuid' => $inbound->ticket_uuid])->assertSuccessful();
+    expect($inbound->fresh()->status)->toBe('boarded');
+});
+
+it('lists each trip of a block with its route and bus for the Operator, now that the Trips view is gone', function () {
+    [$block, $legs, $crew] = bpBlock($this, 2);
+
+    $row = collect($this->actingAs($crew['operator'])->getJson('/api/operator/shift-blocks')->assertSuccessful()->json('data'))
+        ->firstWhere('shift_block_id', $block->shift_block_id);
+
+    expect($row['legs'])->toHaveCount(2)
+        ->and($row['legs'][0]['fleet_route']['route']['route_name'])->toBe('Block Route')
+        ->and($row['legs'][0]['fleet_route']['fleet']['plate_number'])->toStartWith('BP-')
+        ->and(collect($row['legs'])->pluck('trip_id')->all())->toEqualCanonicalizing($legs->pluck('trip_id')->all());
 });

@@ -38,6 +38,16 @@ class FleetRepository
     }
 
     /** Batch 46 step 2: the active buses of an Operator's company, with their routes. */
+    /**
+     * 2026-11-29: every body number a company's buses carry (retired buses too, so a number is never reused).
+     *
+     * @return list<string|null>
+     */
+    public function bodyNumbersOfCompany(int $companyId): array
+    {
+        return Fleet::where('company_id', $companyId)->pluck('body_no')->all();
+    }
+
     public function forCompanyOf(int $companyUserId): Collection
     {
         return CompanyScope::whereFleetOfCompany(Fleet::with('fleetRoutes.route'), $companyUserId)
@@ -52,5 +62,15 @@ class FleetRepository
             Fleet::whereHas('fleetRoutes', fn ($q) => $q->where('fleet_route_id', $fleetRouteId)),
             $companyUserId,
         )->exists();
+    }
+
+    /**
+     * Phase 4 (2026-11-19): the ids of every bus of the Operator's company (moved from FareRuleController::listRules).
+     *
+     * @return array<int, int>
+     */
+    public function idsOfCompany(int $companyUserId): array
+    {
+        return CompanyScope::whereFleetOfCompany(Fleet::query(), $companyUserId)->pluck('fleet_id')->all();
     }
 }

@@ -17,6 +17,7 @@ use App\Services\FareCalculationService;
 use App\Services\FareRuleService;
 use App\Services\TicketService;
 use App\Services\TripService;
+use App\Support\TripCapacity;
 use Illuminate\Foundation\Testing\RefreshDatabase;
 use Illuminate\Support\Carbon;
 use Illuminate\Support\Str;
@@ -227,6 +228,7 @@ it('leaves tickets that were issued before the snapshot columns exist untouched'
 // ---------------------------------------------------------------- Task 5: one definition of "occupied"
 
 it('uses the same sold count for the sale block and the Chauffeur dashboard', function () {
+    config(['booking.allow_standing' => true]); // 2026-11-23: standing is off by default; this tests the rule when on
     [$conductor, $trip, $stops, $fleet] = fdFixture();
     $fleet->update(['seated_capacity' => 2, 'standing_capacity' => 1, 'capacity' => 3]);
     $this->actingAs($conductor)->postJson('/api/conductor/shift/start')->assertSuccessful();
@@ -253,9 +255,35 @@ it('uses the same sold count for the sale block and the Chauffeur dashboard', fu
     expect($summary()['onboard']['total'])->toBe(3)->and($summary()['sold']['total'])->toBe(3);
 });
 
+// 2026-11-24 (production test): the Chauffeur's load showed "0 / 50 seats" for a 40-seat bus; fleets.capacity still
+// counts the old standing places. With standing off, every capacity in the occupancy reply is the seats.
+it('shows the seats as the capacity on the Chauffeur dashboard when standing is not sold', function () {
+    [$conductor, $trip, $stops, $fleet] = fdFixture();
+    $fleet->update(['seated_capacity' => 40, 'standing_capacity' => 10, 'capacity' => 50]);
+    $this->actingAs($conductor)->postJson('/api/conductor/shift/start')->assertSuccessful();
+
+    $data = $this->actingAs($conductor)->getJson('/api/conductor/trips/current/occupancy')->assertSuccessful()->json('data');
+    expect($data['capacity'])->toBe(['total' => 40, 'seated' => 40, 'standing' => 0])
+        ->and($data['total_capacity'])->toBe(40)
+        ->and($data['standing_capacity'])->toBe(0)
+        ->and($data['capacity_summary']['capacity']['total'])->toBe(40);
+});
+
 // ---------------------------------------------------------------- Standing is onsite only, once the seats are full
 
+it('refuses standing passengers when standing is not allowed (the default)', function () {
+    [$conductor, $trip, $stops, $fleet] = fdFixture();
+    $fleet->update(['seated_capacity' => 1, 'standing_capacity' => 2, 'capacity' => 3]);
+    $this->actingAs($conductor)->postJson('/api/conductor/shift/start')->assertSuccessful();
+    $body = ['trip_id' => $trip->trip_id, 'seat_type' => 'standing', 'origin_stop_id' => $stops['B']->stop_id, 'destination_stop_id' => $stops['D']->stop_id];
+
+    $this->postJson('/api/conductor/checkout/quote', $body)->assertUnprocessable()
+        ->assertJsonPath('errors.seat_type.0', 'Standing passengers are not allowed. Sell a seat.');
+    expect(TripCapacity::summary($trip->fresh())['capacity'])->toMatchArray(['seated' => 1, 'standing' => 0, 'total' => 1]);
+});
+
 it('lets a Chauffeur quote and sell standing only once every seat is sold', function () {
+    config(['booking.allow_standing' => true]); // 2026-11-23: standing is off by default; this tests the rule when on
     [$conductor, $trip, $stops, $fleet] = fdFixture();
     $fleet->update(['seated_capacity' => 1, 'standing_capacity' => 2, 'capacity' => 3]);
     $this->actingAs($conductor)->postJson('/api/conductor/shift/start')->assertSuccessful();
@@ -275,6 +303,7 @@ it('lets a Chauffeur quote and sell standing only once every seat is sold', func
 });
 
 it('re-checks seats-first under the lock for a sale but not for a rebook', function () {
+    config(['booking.allow_standing' => true]); // 2026-11-23: standing is off by default; this tests the rule when on
     [, $trip, , $fleet] = fdFixture();
     $fleet->update(['seated_capacity' => 1, 'standing_capacity' => 2, 'capacity' => 3]);
     $tripService = app(TripService::class);

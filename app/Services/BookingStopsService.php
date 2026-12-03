@@ -3,6 +3,7 @@
 namespace App\Services;
 
 use App\Models\FleetRoute;
+use App\Repositories\CompanyRepository;
 use App\Repositories\RouteStopRepository;
 use App\Repositories\TripRepository;
 use App\Support\BookingWindow;
@@ -25,7 +26,18 @@ class BookingStopsService
         private TripRepository $tripRepository,
         private RegionService $regionService,
         private PlaceGroups $places,
+        private CompanyRepository $companies,
     ) {}
+
+    /**
+     * 2026-11-29 (user): the bus companies passengers can choose in the Bus company search.
+     *
+     * @return list<array{company_id: int, company_name: string}>
+     */
+    public function companies(): array
+    {
+        return $this->companies->withActiveBuses();
+    }
 
     /**
      * @return array{groups: array<int, array{municipality: string|null, provinces: array<int, string>, stops: array<int, array{stop_id: int, name: string, route_ids: array<int, int>}>}>}

@@ -3,7 +3,9 @@
 namespace App\Repositories;
 
 use App\Models\Ticket;
+use App\Support\CompanyScope;
 use Illuminate\Contracts\Pagination\LengthAwarePaginator;
+use Illuminate\Database\Eloquent\Collection as EloquentCollection;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Str;
 
@@ -476,5 +478,60 @@ class TicketRepository
             ->orderByDesc('boarded_at')
             ->orderByDesc('created_at')
             ->get();
+    }
+
+    /**
+     * Phase 4 (2026-11-19): the tickets waiting in the Operator's refund queue (moved from
+     * TicketResolutionController::queue): newest first, at most $limit, only the company's trips when one is given.
+     *
+     * @param  array<int, string>  $statuses
+     * @return EloquentCollection<int, Ticket>
+     */
+    public function awaitingResolution(array $statuses, ?int $companyUserId, int $limit = 200): EloquentCollection
+    {
+        return Ticket::with(['trip.fleetRoute.route', 'passenger.user', 'payment'])
+            ->whereIn('status', $statuses)
+            ->when($companyUserId !== null, fn ($q) => $q->whereHas('trip', fn ($t) => CompanyScope::whereMadeByCompany($t, 'trips.company_user_id', $companyUserId)))
+            ->orderByDesc('ticket_id')
+            ->limit($limit)
+            ->get();
+    }
+
+    /**
+     * 2026-11-20: the user ids of the passenger accounts that hold these tickets (guests have none).
+     *
+     * @param  array<int, int>  $ticketIds
+     * @return array<int, int>
+     */
+    public function passengerUserIds(array $ticketIds): array
+    {
+        if ($ticketIds === []) {
+            return [];
+        }
+
+        return Ticket::query()
+            ->join('passenger_users', 'passenger_users.passenger_id', '=', 'tickets.passenger_id')
+            ->whereIn('tickets.ticket_id', $ticketIds)
+            ->distinct()
+            ->pluck('passenger_users.user_id')
+            ->map(fn ($id) => (int) $id)
+            ->all();
+    }
+
+    /**
+     * 2026-11-20: how many upcoming (today or later, not finished) trips of a route have tickets still to be used. A
+     * route's stop order is not changed under them: their passengers' boarding and drop-off stops would move.
+     */
+    public function upcomingTripsWithTicketsOnRoute(int $routeId, string $today): int
+    {
+        return Ticket::query()
+            ->join('trips', 'trips.trip_id', '=', 'tickets.trip_id')
+            ->join('fleets_routes', 'fleets_routes.fleet_route_id', '=', 'trips.fleet_route_id')
+            ->where('fleets_routes.route_id', $routeId)
+            ->where('trips.trip_date', '>=', $today)
+            ->whereIn('trips.status', ['scheduled', 'delayed', 'boarding', 'departed', 'in-progress'])
+            ->whereIn('tickets.status', ['valid', 'boarded'])
+            ->distinct()
+            ->count('trips.trip_id');
     }
 }

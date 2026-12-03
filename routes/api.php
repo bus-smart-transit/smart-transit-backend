@@ -5,6 +5,7 @@ use App\Http\Controllers\AdminGpsSimulationController;
 use App\Http\Controllers\AdminOverviewController;
 use App\Http\Controllers\AssignmentController;
 use App\Http\Controllers\AuthController;
+use App\Http\Controllers\BaggageChargeController;
 use App\Http\Controllers\BookingController;
 use App\Http\Controllers\CalendarSummaryController;
 use App\Http\Controllers\ConductorShiftController;
@@ -26,6 +27,7 @@ use App\Http\Controllers\PassengerController;
 use App\Http\Controllers\PaymentController;
 use App\Http\Controllers\PayMongoController;
 use App\Http\Controllers\PlaceSearchController;
+use App\Http\Controllers\PublicRouteController;
 use App\Http\Controllers\RegionController;
 use App\Http\Controllers\RemittanceController;
 use App\Http\Controllers\ReportingController;
@@ -50,6 +52,7 @@ use App\Http\Controllers\TripNotificationController;
 use App\Http\Controllers\TripTimelineController;
 use App\Http\Controllers\UnfulfilledPaymentController;
 use App\Http\Controllers\UserNotificationController;
+use App\Http\Controllers\XenditController;
 use Illuminate\Support\Facades\Route;
 
 // PUBLIC — no auth required
@@ -150,6 +153,11 @@ Route::get('/region', [RegionController::class, 'show'])->middleware('throttle:p
 // Batch 51 item 3: "Are you in {place}?" on the homepage (a point rounded to about 1 km; cached; own limit).
 Route::get('/region/place', [RegionController::class, 'place'])->middleware('throttle:20,1,region-place');
 Route::get('/routes/{routeId}/stops', [RouteController::class, 'publicStops'])->middleware('throttle:public-read');
+// 2026-11-20 (user): the passengers' route pages (a province picture -> its routes -> one route and today's departures).
+Route::get('/routes', [PublicRouteController::class, 'forProvince'])->middleware('throttle:public-read');
+Route::get('/routes/all', [PublicRouteController::class, 'all'])->middleware('throttle:public-read'); // 2026-11-21 (user): View all routes
+Route::get('/routes/{routeId}', [PublicRouteController::class, 'show'])->whereNumber('routeId')->middleware('throttle:public-read');
+Route::get('/routes/{routeId}/departures', [PublicRouteController::class, 'departures'])->whereNumber('routeId')->middleware('throttle:public-read');
 Route::get('/routes/{routeId}/geometry', [RouteController::class, 'geometry'])->middleware('throttle:public-read');
 Route::get('trips', [TripController::class, 'availableTrips'])->middleware('throttle:public-read');
 // Batch 77: the buses coming to a stop (Track Bus stop pin card).
@@ -175,6 +183,8 @@ Route::post('checkout', [PaymentController::class, 'checkoutOnline'])
     ->middleware(['auth.optional', 'throttle:30,1,checkout']);
 Route::get('tickets/lookup', [TicketController::class, 'guestLookup'])->middleware('throttle:tickets-lookup');
 Route::post('webhooks/paymongo', [PayMongoController::class, 'handle']);
+// 2026-11-26 (user): Xendit's webhook (checked with the dashboard's verification token).
+Route::post('webhooks/xendit', [XenditController::class, 'handle'])->middleware('throttle:120,1,webhooks-xendit');
 Route::get('payments/status', [PaymentController::class, 'onlineStatus'])->middleware('throttle:payment-status'); // 30 a minute per payment reference and IP (AppServiceProvider)
 
 // PASSENGER
@@ -255,17 +265,26 @@ Route::prefix('operator')
         Route::put('stops/{stopId}', [StopController::class, 'update'])->middleware(['company.admin', 'throttle:10,1,mgmt-stops-put']);
         Route::delete('stops/{stopId}', [StopController::class, 'destroy'])->middleware('company.admin');
         Route::post('routes/{routeId}/stops', [RouteController::class, 'addStop'])->middleware('company.admin');
+        // 2026-11-20 (user): edit a route's name and its stop order.
+        Route::patch('routes/{routeId}', [RouteController::class, 'update'])->whereNumber('routeId')->middleware(['company.admin', 'throttle:20,1,mgmt-routes-patch']);
+        Route::put('routes/{routeId}/stops/order', [RouteController::class, 'reorderStops'])->whereNumber('routeId')->middleware(['company.admin', 'throttle:20,1,mgmt-routes-stops-order']);
         Route::delete('routes/{routeId}/stops/{routeStopId}', [RouteController::class, 'removeStop'])->middleware('company.admin');
         Route::patch('routes/{routeId}/stops/{routeStopId}/type', [RouteController::class, 'updateStopType'])->middleware('company.admin');
         Route::patch('routes/{routeId}/stops/{routeStopId}/express', [RouteController::class, 'updateStopExpress'])->middleware('company.admin');
         Route::post('routes/{routeId}/geometry/regenerate', [RouteController::class, 'regenerateGeometry'])->middleware(['company.admin', 'throttle:3,1,mgmt-routes-geometry-regenerate-post']);
         Route::patch('routes/{routeId}/custom-dropoff', [RouteController::class, 'updateCustomDropoff'])->middleware('company.admin');
         Route::get('fleet-routes', [FleetController::class, 'fleetRoutes']);
+        Route::get('fleets/availability', [FleetController::class, 'availability'])->middleware('throttle:120,1,mgmt-fleets-availability'); // 2026-11-21 (user)
         Route::post('fleets', [FleetController::class, 'store'])->middleware('company.admin');
+        // 2026-11-29 (user): the automatic body number the next bus gets (shown on the Add bus form).
+        Route::get('fleets/next-body-number', [FleetController::class, 'nextBodyNumber'])->middleware('company.admin');
         Route::post('fleets/{fleetId}/routes', [FleetController::class, 'assignRoute'])->middleware('company.admin');
 
         // Fare rules
         Route::get('fare-rules', [FareRuleController::class, 'listRules']);
+        // 2026-11-25 (user): the company's baggage prices by size (paid in cash on board); same extra check as fares.
+        Route::get('baggage-fees', [BaggageChargeController::class, 'operatorFees']);
+        Route::put('baggage-fees', [BaggageChargeController::class, 'updateFees'])->middleware(['company.admin', 'step-up', 'throttle:20,1,mgmt-baggage-fees-put']);
         Route::post('fare-rules', [FareRuleController::class, 'storeRule'])->middleware(['company.admin', 'step-up']);        // Route::post('fare/recalculate/{fleetRouteId}', [FareRuleController::class, 'recalculate']);
         // 2026-11-06: edit (end, stop, or change a rule not yet started) and copy to a later date; same extra check.
         Route::patch('fare-rules/{fareRuleId}', [FareRuleController::class, 'updateRule'])->whereNumber('fareRuleId')->middleware(['company.admin', 'step-up', 'throttle:20,1,mgmt-fare-rules-patch']);
@@ -454,6 +473,8 @@ Route::prefix('conductor')
         Route::patch('availability', [StaffAuthController::class, 'updateAvailability']);
         // 2026-10-27: the onsite discounts on for this Chauffeur's bus.
         Route::get('discount-types', [DiscountTypeController::class, 'conductorIndex']);
+        // 2026-11-25 (user): the baggage prices by size for this Chauffeur's bus.
+        Route::get('baggage-fees', [BaggageChargeController::class, 'conductorFees']);
 
         // Batch 18: Shift Block Hand-off System
         Route::get('shift-blocks', [ShiftBlockController::class, 'myBlocksAsConductor']);
@@ -485,6 +506,9 @@ Route::prefix('conductor')
             Route::get('trips/current/check-ins', [TicketController::class, 'checkIns'])->middleware('throttle:120,1,conductor-trips-current-check-ins');
             Route::post('tickets/{ticketId}/alight', [TicketController::class, 'recordAlighting']);
             // Batch 75: a discount claimed online, approved or rejected after the Chauffeur checks the ID.
+            // 2026-11-25 (user): baggage paid in cash on board, and taking one back (same shift only).
+            Route::post('tickets/{ticketId}/baggage', [BaggageChargeController::class, 'store'])->whereNumber('ticketId')->middleware(['throttle:60,1,conductor-baggage-post', 'boarding.open']);
+            Route::patch('baggage/{chargeId}/void', [BaggageChargeController::class, 'void'])->whereNumber('chargeId')->middleware('throttle:30,1,conductor-baggage-void');
             Route::post('tickets/{ticketId}/discount-claim', [TicketController::class, 'reviewDiscountClaim'])->whereNumber('ticketId')->middleware(['throttle:60,1,conductor-discount-claim', 'boarding.open']);
             // 2026-10-27 (§7): a destination group gets off in one action (the single-ticket drop-off above stays as the exception path).
             Route::post('trips/current/drop-off-groups/confirm', [TicketController::class, 'confirmDropOffGroup'])->middleware('throttle:60,1,conductor-trips-current-drop-off-groups-confirm-post');

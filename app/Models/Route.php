@@ -49,6 +49,7 @@ class Route extends Model
         'origin',
         'destination',
         'route_name',
+        'color', // 2026-11-21 (user): the route's own colour (App\Support\RouteColor)
         'allow_custom_dropoff',
         'custom_dropoff_mode',
         'company_id', // 2026-11-06: the company that owns the route (null: the Admin's)
@@ -111,6 +112,12 @@ class Route extends Model
     public function routeStops()
     {
         return $this->hasMany(RouteStop::class, 'route_id', 'route_id')->orderBy('stop_order');
+    }
+
+    /** 2026-11-21 (user): the company that runs the route (shown on the passengers' route pages). */
+    public function company()
+    {
+        return $this->belongsTo(Company::class, 'company_id', 'company_id');
     }
 
     public function fleetRoutes()

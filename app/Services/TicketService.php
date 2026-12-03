@@ -14,6 +14,7 @@ use App\Repositories\TripRepository;
 use App\Support\BaggageFee;
 use App\Support\BusLabel;
 use App\Support\LegDistance;
+use App\Support\LiveUpdates;
 use App\Support\PlaceGroups;
 use App\Support\PriorityBoarding;
 use App\Support\ServiceType;
@@ -561,9 +562,11 @@ class TicketService
             'original_amount' => $reserved['original_amount'] ?? null,
             'discount_amount' => $reserved['discount_amount'] ?? null,
             'discount_id_checked_at' => $reserved['discount_id_checked_at'] ?? null,
-            // Batch 76: priority seat, and whether there is baggage (its fee is already in the amount).
+            // Batch 76: priority seat, and whether there is baggage (2026-11-25: paid on board, apart from the amount).
             'priority_type' => $reserved['priority_type'] ?? null,
             'has_baggage' => ! empty($reserved['has_baggage']),
+            // 2026-11-26: pieces declared online (a cash sale with baggage: 1; more are added as they are paid).
+            'baggage_count' => ! empty($reserved['has_baggage']) ? max(1, (int) ($reserved['baggage_count'] ?? 1)) : 0,
         ]);
 
         if ($passengerId) {
@@ -615,8 +618,9 @@ class TicketService
     }
 
     /**
-     * Batch 76: a cash sale's priority seat (chosen, or implied by a senior or PWD discount) and baggage. The fee is worked
-     * out on the full fare, before any discount (BaggageFee), and added to the amount.
+     * Batch 76: a cash sale's priority seat (chosen, or implied by a senior or PWD discount). 2026-11-25 (user): baggage
+     * is no longer part of the ticket's amount: its size is paid as its own cash payment (BaggageChargeService), and the
+     * ticket only notes that there is baggage.
      *
      * @param  array<string, mixed>  $reserved
      * @param  array<string, mixed>  $item
@@ -625,10 +629,7 @@ class TicketService
     public function withExtras(array $reserved, array $item): array
     {
         $reserved['priority_type'] = PriorityBoarding::resolve($item['priority_type'] ?? null, $reserved['discount_type_key'] ?? ($item['discount_type_key'] ?? null));
-        $fullFare = (float) ($reserved['original_amount'] ?? $reserved['amount'] ?? 0);
-        $reserved['baggage_fee'] = ! empty($item['baggage']) ? BaggageFee::forFare($fullFare) : 0.0;
-        $reserved['has_baggage'] = $reserved['baggage_fee'] > 0;
-        $reserved['amount'] = round((float) ($reserved['amount'] ?? 0) + $reserved['baggage_fee'], 2);
+        $reserved['has_baggage'] = BaggageFee::isSize($item['baggage_size'] ?? null);
 
         return $reserved;
     }
@@ -768,6 +769,8 @@ class TicketService
                 'ticket' => ['Ticket is already boarded.'],
             ]);
         }
+        // 2026-11-20: the passenger's open ticket screen shows "Boarded" at once (live updates).
+        LiveUpdates::tickets($this->ticketRepository->passengerUserIds([(int) $ticket->ticket_id]), (int) $ticket->trip_id);
         $boardedTicket = $this->ticketRepository->findByUuid($uuid);
 
         // Destination label — prefer a named stop; fall back to GPS coords for
@@ -781,7 +784,7 @@ class TicketService
         $originLabel = $boardedTicket->originStop?->stop_name
             ?? (TicketBoarding::isSnapped($boardedTicket) ? TicketBoarding::BETWEEN_STOPS : null);
 
-        return (object) [
+        return (object) ([
             'ticket_id' => $boardedTicket->ticket_id,
             'ticket_uuid' => $boardedTicket->ticket_uuid,
             'passenger_name' => $boardedTicket->passenger?->user?->name ?? 'Guest',
@@ -795,6 +798,26 @@ class TicketService
             'boarded_at' => $boardedTicket->boarded_at,
             // Batch 75: a discount claimed online that the Chauffeur should check now (null when none was claimed).
             'discount_claim' => app(DiscountClaimService::class)->presentForTickets([(int) $boardedTicket->ticket_id])[(int) $boardedTicket->ticket_id] ?? null,
+        ] + $this->boardingDetails($boardedTicket));
+    }
+
+    /**
+     * 2026-11-26 (user): what the Chauffeur's scan pop-up shows about a boarded passenger: the priority seat, the
+     * baggage declared and what was already paid for it on board.
+     *
+     * @return array<string, mixed>
+     */
+    private function boardingDetails(Ticket $ticket): array
+    {
+        $charges = app(BaggageChargeService::class)->presentForTickets([(int) $ticket->ticket_id])[(int) $ticket->ticket_id] ?? [];
+
+        return [
+            'priority_type' => $ticket->priority_type,
+            'priority_label' => PriorityBoarding::label($ticket->priority_type),
+            'has_baggage' => (bool) $ticket->has_baggage,
+            'baggage_count' => (int) $ticket->baggage_count,
+            'baggage_charges' => $charges,
+            'baggage_paid' => round(collect($charges)->sum('amount'), 2),
         ];
     }
 
@@ -804,9 +827,22 @@ class TicketService
         $collection = $tickets->getCollection();
         TripRunInfo::attach($collection->pluck('trip')->filter()->unique('trip_id'));
 
+        $this->attachBaggagePaid($collection);
         $tickets->setCollection($collection->map(fn (Ticket $ticket) => $this->appendValidityWindow($ticket)));
 
         return $tickets;
+    }
+
+    /**
+     * 2026-11-25 (user): the baggage each ticket has paid on board (`baggage_paid`, 0 when none), for the e-ticket.
+     *
+     * @param  iterable<int, Ticket>  $tickets
+     */
+    private function attachBaggagePaid(iterable $tickets): void
+    {
+        $list = collect($tickets);
+        $paid = app(BaggageChargeService::class)->presentForTickets($list->pluck('ticket_id')->map(fn ($id) => (int) $id)->all());
+        $list->each(fn (Ticket $ticket) => $ticket->setAttribute('baggage_paid', round(collect($paid[(int) $ticket->ticket_id] ?? [])->sum('amount'), 2)));
     }
 
     public function getPassengerDashboardFacts(int $passengerId): array
@@ -815,6 +851,7 @@ class TicketService
         $featured = $facts['featured_ticket'];
         if ($featured) {
             TripRunInfo::attach([$featured->trip]);
+            $this->attachBaggagePaid([$featured]);
             $facts['featured_ticket'] = $this->appendValidityWindow($featured);
         }
 
@@ -960,12 +997,16 @@ class TicketService
 
         $todayStr = now()->toDateString();
         $boardedCount = 0;
+        $boardedIds = [];
+        $boardedTripId = null;
         $results = [];
 
         foreach ($tickets as $ticket) {
             $base = [
+                'ticket_id' => (int) $ticket->ticket_id,
                 'ticket_uuid' => $ticket->ticket_uuid,
                 'passenger_name' => $ticket->passenger?->user?->name ?? 'Guest',
+                'origin' => $ticket->originStop?->stop_name,
                 'destination' => $ticket->destinationStop?->stop_name,
                 'seat_type' => $ticket->seat_type,
                 'amount' => (float) $ticket->amount,
@@ -1032,7 +1073,14 @@ class TicketService
                 continue;
             }
             $boardedCount++;
-            $results[] = array_merge($base, ['status' => 'boarded', 'skipped' => false]);
+            $boardedIds[] = (int) $ticket->ticket_id;
+            $boardedTripId = (int) $ticket->trip_id;
+            // 2026-11-26 (user): the scan pop-up lists each boarded passenger's priority seat and baggage.
+            $results[] = array_merge($base, ['status' => 'boarded', 'skipped' => false], $this->boardingDetails($ticket->fresh()));
+        }
+        // 2026-11-20: the passengers' open ticket screens show "Boarded" at once (live updates).
+        if ($boardedIds !== []) {
+            LiveUpdates::tickets($this->ticketRepository->passengerUserIds($boardedIds), $boardedTripId);
         }
 
         return [

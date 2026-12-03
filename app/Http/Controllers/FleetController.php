@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Http\Requests\AssignFleetRouteRequest;
+use App\Http\Requests\FleetAvailabilityRequest;
 use App\Http\Requests\StoreFleetRequest;
 use App\Http\Requests\UpdateFleetRequest;
 use App\Services\AuditLogger;
@@ -38,6 +39,17 @@ class FleetController extends Controller
         $fleet = $this->fleetService->registerFleet($request->validated(), $staffProfile->company_user_id);
 
         return $this->success($fleet, 'Fleet registered successfully');
+    }
+
+    /** 2026-11-29 (user): the body number the Operator's next bus will get, shown on the Add bus form. */
+    public function nextBodyNumber(Request $request)
+    {
+        $staffProfile = $this->staffService->getStaffProfile($request->user());
+        if (! $staffProfile) {
+            return $this->error('Staff profile not found for this account.');
+        }
+
+        return $this->success(['body_no' => $this->fleetService->nextBodyNumber((int) $staffProfile->company_user_id)], 'Next body number');
     }
 
     public function update(UpdateFleetRequest $request, int $fleetId)
@@ -81,6 +93,17 @@ class FleetController extends Controller
         // computed on demand at quote/booking time (see FareRuleService),
         // not precomputed and stored.
         return $this->success($fleetRoute, 'Route assigned successfully');
+    }
+
+    /** 2026-11-21 (user): GET operator/fleets/availability - which buses can take this trip, and why not. */
+    public function availability(FleetAvailabilityRequest $request)
+    {
+        $data = $request->validated();
+
+        return $this->success(
+            $this->fleetService->availability($this->operatorScope($request), (int) $data['route_id'], $data['trip_date'], $data['departure_time'], $data['service_type'] ?? null),
+            'Bus availability retrieved'
+        );
     }
 
     public function fleetRoutes(Request $request)

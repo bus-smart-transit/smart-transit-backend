@@ -2,6 +2,7 @@
 
 namespace App\Services;
 
+use App\Contracts\PaymentGateway;
 use App\Models\Payment;
 use App\Models\RouteStop;
 use App\Models\Ticket;
@@ -10,9 +11,11 @@ use App\Models\Trip;
 use App\Models\TripCancellation;
 use App\Repositories\RouteStopRepository;
 use App\Repositories\TicketRepository;
+use App\Repositories\TicketResolutionRepository;
 use App\Support\CompanyScope;
 use App\Support\LegDistance;
 use Illuminate\Support\Carbon;
+use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Cache;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\Facades\Log;
@@ -61,6 +64,7 @@ class TicketResolutionService
         private RouteStopRepository $routeStops,
         private FcmService $fcm,
         private ShiftCashService $shiftCash,
+        private TicketResolutionRepository $resolutionRows,
     ) {}
 
     /** What the passenger (or the staff member acting for them) sees for one ticket. @return array<string, mixed> */
@@ -285,7 +289,7 @@ class TicketResolutionService
         $amountCentavos = (int) round(((float) $resolution->amount + (float) $resolution->fee_amount) * 100);
 
         try {
-            $payMongo = app(PayMongoService::class);
+            $payMongo = app(PaymentGateway::class);
             $payId = $payment->gateway_payment_id ?: ($payment->gateway_reference ? $payMongo->findPaymentIdForCheckoutSession($payment->gateway_reference) : null);
             if (! $payId) {
                 throw new \RuntimeException('The payment could not be found at the payment provider.');
@@ -431,7 +435,7 @@ class TicketResolutionService
             ->orderBy('id')
             ->get()
             ->each(function (TicketResolution $resolution) use ($giveUp, &$settled, &$review) {
-                $refund = app(PayMongoService::class)->retrieveRefund((string) $resolution->gateway_refund_id);
+                $refund = app(PaymentGateway::class)->retrieveRefund((string) $resolution->gateway_refund_id);
                 $status = strtolower((string) ($refund['attributes']['status'] ?? ''));
                 if ($refund && in_array($status, ['succeeded', 'failed'], true) && ($refund['id'] ?? null) === $resolution->gateway_refund_id) {
                     $this->handleGatewayRefund($refund);
@@ -723,6 +727,7 @@ class TicketResolutionService
             'alighting_distance_m' => $ticket->alighting_distance_m,
             // Batch 76: the baggage and priority seat move with the passenger.
             'has_baggage' => (bool) $ticket->has_baggage,
+            'baggage_count' => (int) $ticket->baggage_count,
             'priority_type' => $ticket->priority_type,
         ]);
 
@@ -901,5 +906,33 @@ class TicketResolutionService
         if ($user) {
             $this->fcm->sendToUser($user, $title, $body, $data);
         }
+    }
+
+    /**
+     * Phase 4 (2026-11-19): the tickets in the Operator's refund queue (awaiting a choice, refund pending or in review),
+     * newest first, at most 200; only the company's trips when $companyUserId is given (null = every company, Admin).
+     *
+     * @return \Illuminate\Database\Eloquent\Collection<int, Ticket>
+     */
+    public function queueTickets(?int $companyUserId): \Illuminate\Database\Eloquent\Collection
+    {
+        return $this->tickets->awaitingResolution([TripCancellationService::AWAITING_CHOICE, self::PENDING, self::REVIEW], $companyUserId);
+    }
+
+    /**
+     * Phase 4 (2026-11-19): the resolutions of these tickets, keyed by ticket id.
+     *
+     * @param  array<int, int>  $ticketIds
+     * @return Collection<int, TicketResolution>
+     */
+    public function resolutionsForTickets(array $ticketIds): Collection
+    {
+        return $this->resolutionRows->forTicketIds($ticketIds);
+    }
+
+    /** Phase 4 (2026-11-19): one resolution with its ticket and trip, for the Operator's company check. */
+    public function findForStaff(int $resolutionId): ?TicketResolution
+    {
+        return $this->resolutionRows->findWithTicketTrip($resolutionId);
     }
 }

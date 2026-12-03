@@ -81,14 +81,29 @@ class ShiftBlockRepository
             ->first();
     }
 
-    /** When the block ended: its last completed leg, else the last time the row changed. */
+    /**
+     * When the block ended: its last completed leg, else its last leg's planned departure.
+     *
+     * 2026-11-25 (production bug): the fallback was the time the block's row last changed, so reviewing or otherwise
+     * touching an old block (for example one whose legs were all cancelled) made its crew "not rested" for 12 hours.
+     */
     public function blockEndedAt(ShiftBlock $block): ?Carbon
     {
+        $tz = config('app.timezone', 'Asia/Manila');
         $lastLeg = $block->legs->where('status', 'completed')->max(fn ($leg) => $leg->completed_at?->getTimestamp());
+        if ($lastLeg) {
+            return Carbon::createFromTimestamp($lastLeg, $tz);
+        }
 
-        return $lastLeg
-            ? Carbon::createFromTimestamp($lastLeg, config('app.timezone', 'Asia/Manila'))
-            : $block->updated_at;
+        $planned = $block->legs
+            ->map(fn ($leg) => $leg->trip_date && $leg->departure_time
+                ? Carbon::parse(Carbon::parse($leg->trip_date)->toDateString().' '.$leg->departure_time, $tz)
+                : null)
+            ->filter()
+            ->sortByDesc(fn (Carbon $at) => $at->getTimestamp())
+            ->first();
+
+        return $planned ?? ($block->scheduled_date ? Carbon::parse($block->scheduled_date->toDateString().' 23:59:59', $tz) : $block->updated_at);
     }
 
     /**
@@ -117,9 +132,13 @@ class ShiftBlockRepository
             ->get();
     }
 
+    /**
+     * 2026-11-27: each trip carries its route and bus, for the trip buttons and details in the block's pop-up
+     * (Schedule > Blocks replaced the Trips view).
+     */
     public function listForOperator(int $operatorCompanyUserId, ?string $statusFilter = null, ?int $limit = null): Collection
     {
-        $query = ShiftBlock::with(['fleet', 'driver.user', 'conductor.user', 'legs'])
+        $query = ShiftBlock::with(['fleet', 'driver.user', 'conductor.user', 'legs.fleetRoute.route', 'legs.fleetRoute.fleet'])
             ->tap(fn ($q) => CompanyScope::whereMadeByCompany($q, 'company_user_id', $operatorCompanyUserId))
             ->orderByDesc('scheduled_date');
 
@@ -135,7 +154,7 @@ class ShiftBlockRepository
 
     public function paginateForOperator(int $operatorCompanyUserId, int $page, int $perPage): LengthAwarePaginator
     {
-        return ShiftBlock::with(['fleet', 'driver.user', 'conductor.user', 'legs'])
+        return ShiftBlock::with(['fleet', 'driver.user', 'conductor.user', 'legs.fleetRoute.route', 'legs.fleetRoute.fleet'])
             ->tap(fn ($q) => CompanyScope::whereMadeByCompany($q, 'company_user_id', $operatorCompanyUserId))
             ->orderByDesc('scheduled_date')
             ->orderByDesc('shift_block_id')

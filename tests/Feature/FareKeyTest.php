@@ -137,12 +137,13 @@ it('prices regular and express separately and sells express only where an expres
     $express = fkTrip($fleet, $operator, 'express', 'outbound', '09:00');
 
     // No express rule yet: refused as "Fare unavailable", with no borrowing from the regular rule.
-    expect(fn () => fkPrice($express, $stops, 'B', 'D'))->toThrow(ValidationException::class, 'Fare unavailable');
+    // 2026-11-21 (user): express is Non-stop, so its journey is the route's two ends.
+    expect(fn () => fkPrice($express, $stops, 'A', 'E'))->toThrow(ValidationException::class, 'Fare unavailable');
     expect(fkPrice($regular, $stops, 'B', 'D')['amount'])->toBe(47.0);
 
     // Once an express rule exists for the class, the same trip is priced from it (its own base, base distance and rate).
     fkRule('aircon', 'express', 20.00, 3.00, ['base_distance_km' => 10]);
-    expect(fkPrice($express, $stops, 'B', 'D')['amount'])->toBe(50.0); // 20 + (20 - 10) x 3
+    expect(fkPrice($express, $stops, 'A', 'E')['amount'])->toBe(110.0); // 20 + (40 - 10) x 3
     expect(fkPrice($regular, $stops, 'B', 'D')['amount'])->toBe(47.0); // regular untouched
 });
 
@@ -271,12 +272,12 @@ it('stores the vehicle class canonically, rejects an unknown one and refuses ove
     $service = app(FareRuleService::class);
 
     // "Deluxe" is part of aircon.
-    $rule = $service->createFareRule(['vehicle_class' => 'Deluxe', 'seat_type' => 'seated', 'base_fare' => 13, 'fare_per_km' => 2.25, 'effective_from' => '2026-10-01']);
+    $rule = $service->createFareRule(['vehicle_class' => 'Deluxe', 'seat_type' => 'seated', 'base_fare' => 13, 'fare_per_km' => 2.25, 'base_distance_km' => 5, 'effective_from' => '2026-10-01']);
     expect($rule->vehicle_class)->toBe('aircon')->and($rule->service_type)->toBe('regular')->and($rule->rounding_mode)->toBe('nearest');
 
     // Same key in force on the same days: refused. A different service type or a later period is fine.
-    expect(fn () => $service->createFareRule(['vehicle_class' => 'aircon', 'seat_type' => 'seated', 'base_fare' => 1, 'fare_per_km' => 1, 'effective_from' => '2026-12-01']))->toThrow(ValidationException::class);
-    expect($service->createFareRule(['vehicle_class' => 'aircon', 'service_type' => 'express', 'seat_type' => 'seated', 'base_fare' => 1, 'fare_per_km' => 1])->fare_rule_id)->toBeInt();
+    expect(fn () => $service->createFareRule(['vehicle_class' => 'aircon', 'seat_type' => 'seated', 'base_fare' => 1, 'fare_per_km' => 1, 'base_distance_km' => 5, 'effective_from' => '2026-12-01']))->toThrow(ValidationException::class);
+    expect($service->createFareRule(['vehicle_class' => 'aircon', 'service_type' => 'express', 'seat_type' => 'seated', 'base_fare' => 1, 'fare_per_km' => 1, 'base_distance_km' => 5])->fare_rule_id)->toBeInt();
     // A general rule needs a class.
     expect(fn () => $service->createFareRule(['seat_type' => 'seated', 'base_fare' => 1, 'fare_per_km' => 1]))->toThrow(ValidationException::class);
 
