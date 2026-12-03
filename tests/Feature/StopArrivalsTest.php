@@ -129,3 +129,15 @@ it('lists a delayed bus that has not left yet', function () {
     expect($data['total'])->toBe(2)
         ->and($data['arrivals'][0])->toMatchArray(['status' => 'delayed', 'eta_minutes' => 0, 'scheduled_time' => '06:55', 'late_by_minutes' => 5, 'delayed' => true]);
 });
+
+// 2026-12-03 (user): the stop card separates outbound and inbound buses, so each arrival says which way it runs.
+it('says whether each bus is outbound or inbound', function () {
+    $f = saFixture();
+    ($f['trip'])('07:05');
+    ($f['trip'])('07:00')->update(['leg_direction' => 'reverse']);
+
+    $arrivals = collect($this->getJson('/api/stops/'.$f['stops']['C']->stop_code.'/arrivals?limit=10')->assertOk()->json('data.arrivals'));
+
+    expect($arrivals->map(fn ($a) => [$a['direction'], $a['destination']])->all())
+        ->toEqualCanonicalizing([['outbound', 'Sa Stop E'], ['inbound', 'Sa Stop A']]);
+});

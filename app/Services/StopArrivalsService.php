@@ -74,6 +74,8 @@ class StopArrivalsService
                 'body_no' => $fleet?->body_no,
                 'bus_label' => BusLabel::for($fleet),
                 'destination' => $destination['name'] ?? null,
+                // 2026-12-03 (user): the card separates outbound and inbound buses (a reverse leg is inbound).
+                'direction' => $trip->leg_direction === 'reverse' ? 'inbound' : 'outbound',
                 'eta' => $eta->toIso8601String(),
                 'eta_time' => $eta->format('H:i'),
                 'eta_minutes' => max(0, (int) ceil($now->diffInSeconds($eta, false) / 60)),
