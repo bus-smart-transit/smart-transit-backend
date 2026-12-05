@@ -191,3 +191,22 @@ it('is for the Operator only', function () {
     $this->actingAs($f['driver'])->postJson('/api/operator/shift-blocks/range', sbrBody($f, '2026-10-07', '2026-10-08'))->assertForbidden();
     expect(ShiftBlock::count())->toBe(0);
 });
+
+// 2026-12-05 (user: an 8-day range with the crew left for later gave a server error): the form sent the empty
+// Driver and Chauffeur as 0, saved as a person that does not exist. 0 or empty now means "no crew yet".
+it('schedules an 8-day range with the crew left for later, sent as 0 or empty', function () {
+    $f = sbrFixture();
+    $body = array_merge(sbrBody($f, '2026-10-07', '2026-10-14'), ['driver_id' => 0, 'conductor_id' => 0]);
+
+    $this->actingAs($f['operator'])->postJson('/api/operator/shift-blocks/range/preview', $body)->assertSuccessful();
+    $result = $this->actingAs($f['operator'])->postJson('/api/operator/shift-blocks/range', $body)->assertSuccessful()->json('data');
+
+    expect($result['create_count'])->toBe(8)
+        ->and(ShiftBlock::whereNull('driver_id')->whereNull('conductor_id')->count())->toBe(8)
+        ->and(Trip::whereNotNull('driver_id')->orWhereNotNull('conductor_id')->count())->toBe(0);
+
+    $one = array_merge(sbrBody($f, '2026-10-20', '2026-10-20'), ['driver_id' => '', 'conductor_id' => '']);
+    unset($one['from_date'], $one['to_date']);
+    $this->actingAs($f['operator'])->postJson('/api/operator/shift-blocks', $one + ['scheduled_date' => '2026-10-20'])->assertSuccessful();
+    expect(ShiftBlock::whereDate('scheduled_date', '2026-10-20')->value('conductor_id'))->toBeNull();
+});

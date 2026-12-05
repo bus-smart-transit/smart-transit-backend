@@ -2,6 +2,7 @@
 
 namespace App\Http\Requests;
 
+use App\Http\Requests\Concerns\NormalizesCrewIds;
 use App\Rules\EvenLegCount;
 use Illuminate\Foundation\Http\FormRequest;
 
@@ -10,6 +11,8 @@ use Illuminate\Foundation\Http\FormRequest;
  */
 class ShiftBlockStoreRequest extends FormRequest
 {
+    use NormalizesCrewIds;
+
     public function authorize(): bool
     {
         return true;
